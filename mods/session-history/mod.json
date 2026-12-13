@@ -1,11 +1,22 @@
 {
   "place": "none",
   "title": "History",
+  "overlay": {
+    "kind": "dialog",
+    "width": 0.94,
+    "height": 0.88,
+    "frame": "none"
+  },
   "palette": [
     {
       "title": "Toggle History panel",
       "command": "session-history.toggle",
       "words": "history recent sessions resume"
+    },
+    {
+      "title": "Toggle Fullscreen History",
+      "command": "session-history.toggle-full",
+      "words": "history fullscreen sessions resume expand"
     },
     {
       "title": "Refresh History sessions",

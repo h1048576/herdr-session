@@ -19,11 +19,9 @@ if (-not (Test-Path $HerdrAppHome)) {
   throw "Herdr app home not found: $HerdrAppHome"
 }
 
-# 1. Sync mod files
+# 1. Sync mod files (including icons/)
 New-Item -ItemType Directory -Force -Path $dstModDir | Out-Null
-Get-ChildItem -Path $srcModDir -File | ForEach-Object {
-  Copy-Item -Path $_.FullName -Destination (Join-Path $dstModDir $_.Name) -Force
-}
+Copy-Item -Path (Join-Path $srcModDir "*") -Destination $dstModDir -Recurse -Force
 Write-Host "Copied mod to $dstModDir"
 
 # 2. Patch layout JSON (idempotent, with backup)
@@ -161,11 +159,108 @@ if (Test-Path $layoutPath) {
     $sidebar.children = $children.ToArray()
   }
 
+  # Register inline fullscreen history view inside work-stack (matching Tasks / herdr-kanban)
+  $historyViewNode = [ordered]@{
+    id = "history-view"
+    type = "block"
+    content = [ordered]@{
+      mod = "session-history"
+      props = [ordered]@{
+        role = "full"
+      }
+    }
+  }
+
+  $workStack = Find-NodeById $layout "work-stack"
+  if ($null -ne $workStack) {
+    $stackChildren = [System.Collections.ArrayList]@()
+    foreach ($child in @($workStack.children)) {
+      if ($child.id -eq "history-view") { continue }
+      [void]$stackChildren.Add($child)
+    }
+    [void]$stackChildren.Add($historyViewNode)
+    $workStack.children = $stackChildren.ToArray()
+  } else {
+    $work = Find-NodeById $layout "work"
+    if ($null -ne $work -and $null -ne $work.children) {
+      $newWorkChildren = [System.Collections.ArrayList]@()
+      foreach ($child in $work.children) {
+        if ($child.id -eq "work-body") {
+          $wrapped = [ordered]@{
+            id = "work-stack"
+            type = "stack"
+            active = "work-body"
+            children = @($child, $historyViewNode)
+          }
+          [void]$newWorkChildren.Add($wrapped)
+        } else {
+          [void]$newWorkChildren.Add($child)
+        }
+      }
+      $work.children = $newWorkChildren.ToArray()
+    }
+  }
+
   $json = $layout | ConvertTo-Json -Depth 32
   [System.IO.File]::WriteAllText($layoutPath, $json + "`n", (New-Object System.Text.UTF8Encoding($false)))
   Write-Host "Updated layout: $layoutPath"
 } else {
   Write-Warning "Layout file not found: $layoutPath (skipped layout patch)"
+}
+
+# 2b. Patch tabs / spaces / agents mods so clicking any Tab / Space / Agent closes History (matching Tasks)
+$navMods = @("tabs-no-confirm", "spaces-no-confirm", "agents-fixed-title")
+foreach ($modName in $navMods) {
+  $modJs = Join-Path $HerdrAppHome "mods\$modName\main.js"
+  if (-not (Test-Path $modJs)) { continue }
+  $raw = [System.IO.File]::ReadAllText($modJs, [System.Text.Encoding]::UTF8)
+  $eol = if ($raw.Contains("`r`n")) { "`r`n" } else { "`n" }
+  $lines = $raw -split "\r?\n"
+  $outLines = [System.Collections.ArrayList]@()
+  $changed = $false
+  foreach ($line in $lines) {
+    if ($line -match "// session-history-exit\s*$") {
+      $changed = $true
+      continue
+    }
+    if ($line -match '^(\s*)if \((?:find\(layout\(\), "work-stack"\)\?\.active === "kanban-view"|\["kanban-view", "history-view"\]\.includes\(find\(layout\(\), "work-stack"\)\?\.active\))\) run\("layout\.select", \{ stack: "work-stack", child: "work-body" \}\); // herdr-kanban-exit\s*$') {
+      $indent = $Matches[1]
+      [void]$outLines.Add("${indent}if ([`"kanban-view`", `"history-view`"].includes(find(layout(), `"work-stack`")?.active)) run(`"layout.select`", { stack: `"work-stack`", child: `"work-body`" }); // herdr-kanban-exit")
+      [void]$outLines.Add("${indent}if (shared(`"sessionHistory.fullOverlayOpen`")) run(`"session-history.close-full`"); // session-history-exit")
+      [void]$outLines.Add("${indent}run(`"session-history.collapse`"); // session-history-exit")
+      $changed = $true
+      continue
+    }
+    [void]$outLines.Add($line)
+  }
+  if ($changed) {
+    $newContent = ($outLines.ToArray() -join $eol)
+    [System.IO.File]::WriteAllText($modJs, $newContent, (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host "Patched navigation exit hook: $modJs"
+  }
+}
+
+# 2c. Bind global shortcut alt-h -> session-history.toggle-full in keys.json (matching alt-k for Tasks)
+$keysPath = Join-Path $HerdrAppHome "keys.json"
+if (Test-Path $keysPath) {
+  $keysObj = Get-Content -Path $keysPath -Raw -Encoding UTF8 | ConvertFrom-Json
+  if ($null -eq $keysObj.global) {
+    $keysObj | Add-Member -NotePropertyName "global" -NotePropertyValue ([PSCustomObject]@{})
+  }
+  $existingAltH = $keysObj.global.PSObject.Properties["alt-h"]
+  if ($null -eq $existingAltH) {
+    $keysObj.global | Add-Member -NotePropertyName "alt-h" -NotePropertyValue "session-history.toggle-full"
+    $keysJson = $keysObj | ConvertTo-Json -Depth 16
+    [System.IO.File]::WriteAllText($keysPath, $keysJson + "`n", (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host "Added alt-h shortcut to $keysPath"
+  } elseif ($existingAltH.Value -ne "session-history.toggle-full") {
+    $keysObj.global."alt-h" = "session-history.toggle-full"
+    $keysJson = $keysObj | ConvertTo-Json -Depth 16
+    [System.IO.File]::WriteAllText($keysPath, $keysJson + "`n", (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host "Updated alt-h shortcut in $keysPath"
+  }
+} else {
+  Write-Warning "keys.json not found: $keysPath (skipped keybinding patch)"
 }
 
 # 3. Validate mod with herdr-app check

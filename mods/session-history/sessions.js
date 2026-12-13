@@ -8,8 +8,9 @@ export const STORAGE_DISMISSED = "herdr.sessionHistory.dismissed.v1";
 export const STORAGE_LIVE = "herdr.sessionHistory.live.v2";
 export const STORAGE_UI = "herdr.sessionHistory.ui.v1";
 
-export const MAX_HISTORY_ITEMS = 80;
-const MAX_PARSED_CACHE = 160;
+export const MAX_HISTORY_ITEMS = 200;
+export const MAX_HISTORY_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+const MAX_PARSED_CACHE = 240;
 
 export const AGENT_META = {
   antigravity: { name: "Antigravity", icon: "icons/antigravity.svg", tint: false },
@@ -499,7 +500,10 @@ export function buildMergedHistory({
     merged.set(key, combined);
   }
 
+  const cutoff = Date.now() - MAX_HISTORY_AGE_MS;
+
   return [...merged.values()]
+    .filter((item) => !item.finishedAt || item.finishedAt >= cutoff)
     .sort((a, b) => (b.finishedAt || 0) - (a.finishedAt || 0))
     .slice(0, MAX_HISTORY_ITEMS);
 }
