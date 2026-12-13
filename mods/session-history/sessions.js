@@ -1,0 +1,505 @@
+// Session discovery, enrichment, persistence, and formatting helpers.
+
+import { normalizeAgentKey, extractAlmaSession, parseScreenForResume, formatDisplayResumeCommand } from "./resume.js";
+
+export const STORAGE_HISTORY = "herdr.sessionHistory.items.v3";
+export const STORAGE_PARSED = "herdr.sessionHistory.parsed.v3";
+export const STORAGE_DISMISSED = "herdr.sessionHistory.dismissed.v1";
+export const STORAGE_LIVE = "herdr.sessionHistory.live.v2";
+export const STORAGE_UI = "herdr.sessionHistory.ui.v1";
+
+export const MAX_HISTORY_ITEMS = 80;
+const MAX_PARSED_CACHE = 160;
+
+export const AGENT_META = {
+  antigravity: { name: "Antigravity", icon: "icons/antigravity.svg", tint: false },
+  claude: { name: "Claude Code", icon: "icons/claude.svg", tint: false },
+  codex: { name: "Codex", icon: "icons/codex.svg", tint: false },
+  opencode: { name: "OpenCode", icon: "icons/opencode.svg", tint: true },
+  pi: { name: "Pi", icon: "icons/pi.svg", tint: true },
+  omp: { name: "oh-my-pi", icon: "icons/omp.svg", tint: true },
+  gemini: { name: "Gemini", icon: "icons/gemini.svg", tint: true },
+  cursor: { name: "Cursor", icon: "icons/cursor.svg", tint: true },
+  copilot: { name: "Copilot", icon: "icons/copilot.svg", tint: true },
+  grok: { name: "Grok", icon: "icons/grok.svg", tint: true },
+  kimi: { name: "Kimi", icon: "icons/kimi.svg", tint: false },
+  qoder: { name: "Qoder", icon: "icons/qoder.svg", tint: true },
+  droid: { name: "Droid", icon: "icons/shell.svg", tint: true },
+  shell: { name: "Terminal", icon: "icons/shell.svg", tint: true },
+};
+
+export function getAgentMeta(agentKey) {
+  const key = normalizeAgentKey(agentKey);
+  if (key && AGENT_META[key]) return { key, ...AGENT_META[key] };
+  return { key: "shell", ...AGENT_META.shell };
+}
+
+export function loadJson(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw);
+    return parsed ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export function saveJson(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {}
+}
+
+export function formatDuration(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return "";
+  const m = Math.floor(ms / 60000);
+  if (m < 1) return "<1m";
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h`;
+  const d = Math.floor(h / 24);
+  if (d < 30) return `${d}d`;
+  return `${Math.floor(d / 30)}mo`;
+}
+
+const MAX_CWD_LEN = 26;
+
+export function shortenCwd(path) {
+  if (!path || path.length <= MAX_CWD_LEN) return path;
+
+  const win = path.match(/^([A-Za-z]:)[\\/](.*)$/);
+  if (win) {
+    const drive = win[1];
+    const parts = win[2].split(/[\\/]+/).filter(Boolean);
+    if (parts.length > 2) {
+      const short = `${drive}\\...\\${parts.slice(-2).join("\\")}`;
+      if (short.length < path.length) return short;
+    }
+    return path;
+  }
+
+  if (path.startsWith("~/") || path.startsWith("~\\")) {
+    const sep = path[1];
+    const parts = path.slice(2).split(/[\\/]+/).filter(Boolean);
+    if (parts.length > 2) {
+      const short = `~${sep}...${sep}${parts.slice(-2).join(sep)}`;
+      if (short.length < path.length) return short;
+    }
+    return path;
+  }
+
+  if (path.startsWith("/")) {
+    const parts = path.slice(1).split("/").filter(Boolean);
+    if (parts.length > 2) {
+      const short = `/.../${parts.slice(-2).join("/")}`;
+      if (short.length < path.length) return short;
+    }
+    return path;
+  }
+
+  return path;
+}
+
+export function formatCwd(cwd, homeDir, machine = null) {
+  if (!cwd) return "";
+  let display = cwd;
+  if (!machine && homeDir) {
+    const normCwd = cwd.replace(/\\/g, "/").replace(/\/+$/, "");
+    const normHome = homeDir.replace(/\\/g, "/").replace(/\/+$/, "");
+    if (normCwd.toLowerCase() === normHome.toLowerCase()) return "~";
+    if (normCwd.toLowerCase().startsWith(normHome.toLowerCase() + "/")) {
+      display = "~" + normCwd.slice(normHome.length);
+    }
+  }
+  if (/^[A-Za-z]:[\\/]/.test(display)) {
+    display = display.replace(/\//g, "\\").replace(/\\+$/, "");
+    if (/^[A-Za-z]:$/.test(display)) display += "\\";
+  }
+  return shortenCwd(display);
+}
+
+export function folderBasename(path) {
+  if (!path) return "";
+  const cleaned = path.replace(/[\\/]+$/, "");
+  if (!cleaned) return path;
+  const parts = cleaned.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || cleaned;
+}
+
+export function coreTerminalsPath(homeDir, platform) {
+  if (!homeDir) return null;
+  if (platform === "windows") {
+    return `${homeDir}\\AppData\\Local\\herdr-core\\default\\terminals.json`;
+  }
+  if (platform === "macos") {
+    return `${homeDir}/Library/Application Support/herdr-core/default/terminals.json`;
+  }
+  return `${homeDir}/.local/share/herdr-core/default/terminals.json`;
+}
+
+function joinPath(homeDir, rel, platform) {
+  const sep = platform === "windows" ? "\\" : "/";
+  return `${homeDir.replace(/[\\/]+$/, "")}${sep}${rel.replace(/[\\/]+/g, sep)}`;
+}
+
+/**
+ * Load optional sessionId -> user prompt title lookup from local Claude/Codex history files.
+ * Safe against missing or >1MiB files.
+ */
+export async function loadLocalAgentTitles(readTextFile, homeDir, platform) {
+  const titles = new Map();
+  if (!homeDir) return titles;
+
+  const cleanPrompt = (rawText, pastedContents) => {
+    let text = String(rawText ?? "").replace(/\s+/g, " ").trim();
+    if (!text) return "";
+    // Expand Claude Code's `[Pasted text #1 +N lines]` placeholder when possible
+    if (/^\[Pasted text #\d+[^\]]*\]$/.test(text) && pastedContents && typeof pastedContents === "object") {
+      const first = Object.values(pastedContents)[0];
+      const content = typeof first === "string" ? first : first?.content;
+      if (content) {
+        text = String(content).replace(/\s+/g, " ").trim();
+      } else {
+        return "";
+      }
+    }
+    text = text.replace(/\[Image #\d+\]/g, "").replace(/\s+/g, " ").trim();
+    if (/^\[Pasted text #\d+/.test(text)) return "";
+    return text.length > 96 ? text.slice(0, 96) + "…" : text;
+  };
+
+  const parseJsonl = (raw, kind) => {
+    if (!raw) return;
+    const lines = raw.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (!line) continue;
+      try {
+        const obj = JSON.parse(line);
+        if (kind === "claude" && obj.sessionId && obj.display) {
+          const text = cleanPrompt(obj.display, obj.pastedContents);
+          if (text) titles.set(obj.sessionId, text);
+        } else if (kind === "codex" && obj.session_id && obj.text) {
+          const text = cleanPrompt(obj.text, null);
+          if (text && !titles.has(obj.session_id)) {
+            titles.set(obj.session_id, text);
+          }
+        }
+      } catch {}
+    }
+  };
+
+  try {
+    const claudeRaw = await readTextFile(joinPath(homeDir, ".claude/history.jsonl", platform));
+    parseJsonl(claudeRaw, "claude");
+  } catch {}
+
+  try {
+    const codexRaw = await readTextFile(joinPath(homeDir, ".codex/history.jsonl", platform));
+    parseJsonl(codexRaw, "codex");
+  } catch {}
+
+  return titles;
+}
+
+/**
+ * Read finished & live terminal records from herdr-core (terminals.json + hc ls --all).
+ */
+export async function fetchCoreTerminals(readTextFile, hc, homeDir, platform) {
+  const byAddr = new Map();
+
+  // 1. Try terminals.json directly (rich metadata: finished_ms, created_ms, last_cwd, labels, printed)
+  const path = coreTerminalsPath(homeDir, platform);
+  if (path) {
+    try {
+      const raw = await readTextFile(path);
+      if (raw) {
+        const doc = JSON.parse(raw);
+        const entries = Object.values(doc?.terminals ?? {});
+        for (const t of entries) {
+          if (!t?.address) continue;
+          byAddr.set(t.address, {
+            address: t.address,
+            state: t.state || "finished",
+            app: t.status?.app || null,
+            argv: Array.isArray(t.argv) ? t.argv : [],
+            reported: Boolean(t.reported),
+            turn: Number(t.turn || 0),
+            cwd: t.last_cwd || t.cwd || "",
+            initialCwd: t.cwd || "",
+            labels: t.labels || {},
+            where: t.labels?.where || "",
+            title: t.title || "",
+            name: t.name || null,
+            createdAt: Number(t.created_ms || 0),
+            finishedAt: Number(t.finished_ms || t.status_ms || t.created_ms || 0),
+            printed: Number(t.printed || 0),
+          });
+        }
+      }
+    } catch {}
+  }
+
+  // 2. Also query `hc ls --all --json` as canonical fallback / supplement
+  try {
+    const r = await hc(["ls", "--all", "--json"]);
+    if (r.code === 0 && r.stdout) {
+      const data = JSON.parse(r.stdout);
+      const list = Array.isArray(data?.terminals) ? data.terminals : [];
+      for (const t of list) {
+        if (!t?.address) continue;
+        const existing = byAddr.get(t.address);
+        if (existing) {
+          existing.state = t.state || existing.state;
+          if (!existing.app && t.agent && !/[\\/]|bash|zsh|fish|pwsh|cmd/i.test(t.agent)) {
+            existing.app = t.agent;
+          }
+          if (!existing.cwd && t.cwd) existing.cwd = t.cwd;
+          if (!existing.where && t.where) existing.where = t.where;
+          if (typeof t.turn === "number" && t.turn > existing.turn) existing.turn = t.turn;
+        } else {
+          byAddr.set(t.address, {
+            address: t.address,
+            state: t.state || "finished",
+            app: t.agent && !/[\\/]|bash|zsh|fish|pwsh|cmd/i.test(t.agent) ? t.agent : null,
+            reported: Boolean(t.turn > 0 || (t.agent && !/[\\/]|bash|zsh|fish|pwsh|cmd/i.test(t.agent))),
+            turn: Number(t.turn || 0),
+            cwd: t.cwd || "",
+            initialCwd: t.cwd || "",
+            labels: {},
+            where: t.where || "",
+            title: "",
+            name: t.name || null,
+            createdAt: 0,
+            finishedAt: 0,
+            printed: 0,
+          });
+        }
+      }
+    }
+  } catch {}
+
+  return [...byAddr.values()];
+}
+
+export function isTransientNoise(term, parsed) {
+  if (parsed?.sessionId) return false;
+  if (/(?:verify|check)-\d+/i.test(term.where || "") && term.turn === 0) return true;
+  if (parsed?.agent) return false;
+  if (term.reported || term.turn > 0) return false;
+  if (extractAlmaSession(term.labels)) return false;
+  if (term.name) return false;
+  const dur = term.finishedAt && term.createdAt ? term.finishedAt - term.createdAt : 0;
+  // Filter quick test/scratch shells that never printed real output or lasted < 12s.
+  if (term.printed <= 2 || (dur > 0 && dur < 12000)) return true;
+  return false;
+}
+
+function cleanWhereLabel(where) {
+  if (!where || typeof where !== "string") return "";
+  const parts = where.split("/").map((s) => s.trim()).filter(Boolean);
+  if (parts.length >= 2) {
+    const tabPart = parts.slice(1).join(" / ");
+    // Ignore default numeric tab names like "1", "2"
+    if (!/^\d+$/.test(tabPart)) return tabPart;
+  }
+  return "";
+}
+
+function pickSessionTitle(item, titleMap) {
+  // Prefer Codex's concise generated session title when available.
+  if (item.agent === "codex" && item.parsedTitle) {
+    return item.parsedTitle;
+  }
+  if (item.sessionId && titleMap?.has(item.sessionId)) {
+    return titleMap.get(item.sessionId);
+  }
+  if (item.parsedTitle) return item.parsedTitle;
+  if (item.paneName) return item.paneName;
+  if (item.tabName && !/^\d+$/.test(item.tabName)) return item.tabName;
+  const whereTitle = cleanWhereLabel(item.where);
+  if (whereTitle) return whereTitle;
+  if (item.rawTitle && !/cmd\.exe|bash\.exe|pwsh\.exe|powershell/i.test(item.rawTitle)) {
+    return item.rawTitle;
+  }
+  const meta = getAgentMeta(item.agent);
+  const folder = folderBasename(item.cwd);
+  if (meta.key !== "shell") {
+    return folder && folder !== "~" ? `${meta.name} · ${folder}` : meta.name;
+  }
+  return folder || "Terminal";
+}
+
+/**
+ * Parse newly finished terminals via `hc read <address>` (cached per address).
+ */
+export async function enrichFinishedTerminals(finishedList, parsedCache, hc, maxReads = 12) {
+  let reads = 0;
+  let dirty = false;
+
+  // Prioritize reported / agent-bearing / most recent finished terminals.
+  const sorted = [...finishedList].sort((a, b) => {
+    const scoreA = (a.reported ? 2 : 0) + (a.turn > 0 ? 2 : 0) + (extractAlmaSession(a.labels) ? 3 : 0);
+    const scoreB = (b.reported ? 2 : 0) + (b.turn > 0 ? 2 : 0) + (extractAlmaSession(b.labels) ? 3 : 0);
+    return scoreB - scoreA || (b.finishedAt || 0) - (a.finishedAt || 0);
+  });
+
+  for (const term of sorted) {
+    if (parsedCache[term.address]) continue;
+    // Skip obvious 1-line transient noise without wasting `hc read` calls
+    if (!term.reported && term.turn === 0 && !extractAlmaSession(term.labels) && term.printed <= 2) {
+      parsedCache[term.address] = {
+        agent: null,
+        sessionId: null,
+        resumeCmd: null,
+        title: null,
+        checkedAt: Date.now(),
+      };
+      dirty = true;
+      continue;
+    }
+    if (reads >= maxReads) break;
+    reads++;
+    try {
+      const r = await hc(["read", term.address]);
+      const text = r.code === 0 ? r.stdout : "";
+      const parsed = parseScreenForResume(text, term);
+      parsedCache[term.address] = {
+        ...parsed,
+        checkedAt: Date.now(),
+      };
+      dirty = true;
+    } catch {
+      const alma = extractAlmaSession(term.labels);
+      parsedCache[term.address] = {
+        agent: alma?.agent || null,
+        sessionId: alma?.sessionId || null,
+        resumeCmd: null,
+        title: null,
+        checkedAt: Date.now(),
+      };
+      dirty = true;
+    }
+  }
+
+  // Trim cache if it grows too large
+  const keys = Object.keys(parsedCache);
+  if (keys.length > MAX_PARSED_CACHE) {
+    keys
+      .sort((a, b) => (parsedCache[a]?.checkedAt || 0) - (parsedCache[b]?.checkedAt || 0))
+      .slice(0, keys.length - MAX_PARSED_CACHE)
+      .forEach((k) => delete parsedCache[k]);
+    dirty = true;
+  }
+
+  return dirty;
+}
+
+/**
+ * Merge live-closed records, core finished terminals, and persisted history.
+ */
+export function buildMergedHistory({
+  coreTerminals,
+  liveSnapshot,
+  storedHistory,
+  parsedCache,
+  titleMap,
+  dismissedSet,
+  liveAddressSet,
+}) {
+  const candidates = [];
+
+  // 1. Stored history items (kept even after hc rm)
+  for (const item of storedHistory) {
+    if (!item?.id) continue;
+    if (item.address && liveAddressSet.has(item.address)) continue;
+    if (dismissedSet.has(item.id) || (item.address && dismissedSet.has(item.address))) continue;
+    candidates.push({ ...item });
+  }
+
+  // 2. Core finished terminals
+  for (const term of coreTerminals) {
+    if (term.state !== "finished") continue;
+    if (liveAddressSet.has(term.address)) continue;
+    const parsed = parsedCache[term.address] || null;
+    const tracked = liveSnapshot[term.address] || null;
+    const alma = extractAlmaSession(term.labels);
+
+    const agent =
+      normalizeAgentKey(parsed?.agent) ||
+      normalizeAgentKey(alma?.agent) ||
+      normalizeAgentKey(tracked?.agent) ||
+      normalizeAgentKey(term.app) ||
+      null;
+    const sessionId = parsed?.sessionId || alma?.sessionId || tracked?.sessionId || null;
+
+    if (isTransientNoise(term, { agent, sessionId }) && !tracked?.wasAgent) {
+      continue;
+    }
+
+    const id = sessionId ? `${agent || "agent"}:${sessionId}` : `term:${term.address}`;
+    if (dismissedSet.has(id) || dismissedSet.has(term.address)) continue;
+
+    const record = {
+      id,
+      address: term.address,
+      agent: agent || "shell",
+      sessionId,
+      resumeCmd: parsed?.resumeCmd || null,
+      cwd: tracked?.cwd || term.cwd || term.initialCwd || "",
+      where: term.where || tracked?.where || "",
+      spaceName: tracked?.spaceName || "",
+      tabName: tracked?.tabName || "",
+      paneName: tracked?.paneName || "",
+      rawTitle: tracked?.title || term.title || "",
+      parsedTitle: parsed?.title || "",
+      finishedAt: term.finishedAt || tracked?.lastSeenAt || term.createdAt || Date.now(),
+      createdAt: term.createdAt || tracked?.startedAt || 0,
+      turn: term.turn || 0,
+      reported: Boolean(term.reported || tracked?.wasAgent),
+      hasCoreSnapshot: true,
+    };
+    record.title = pickSessionTitle(record, titleMap);
+    record.displayCommand = formatDisplayResumeCommand(record);
+    candidates.push(record);
+  }
+
+  // 3. Deduplicate: prefer sessionId key, keeping the richest / most recent record
+  const merged = new Map();
+  for (const item of candidates) {
+    const key = item.sessionId ? `${item.agent || "agent"}:${item.sessionId}` : item.id;
+    item.id = key;
+    if (dismissedSet.has(key) || (item.address && dismissedSet.has(item.address))) continue;
+
+    const prev = merged.get(key);
+    if (!prev) {
+      item.title = pickSessionTitle(item, titleMap);
+      item.displayCommand = formatDisplayResumeCommand(item);
+      merged.set(key, item);
+      continue;
+    }
+
+    const newer = (item.finishedAt || 0) >= (prev.finishedAt || 0) ? item : prev;
+    const older = newer === item ? prev : item;
+    const combined = {
+      ...older,
+      ...newer,
+      agent: newer.agent !== "shell" ? newer.agent : older.agent,
+      sessionId: newer.sessionId || older.sessionId,
+      resumeCmd: newer.resumeCmd || older.resumeCmd,
+      cwd: newer.cwd || older.cwd,
+      parsedTitle: newer.parsedTitle || older.parsedTitle,
+      paneName: newer.paneName || older.paneName,
+      tabName: newer.tabName || older.tabName,
+      hasCoreSnapshot: Boolean(newer.hasCoreSnapshot || older.hasCoreSnapshot),
+    };
+    combined.title = pickSessionTitle(combined, titleMap);
+    combined.displayCommand = formatDisplayResumeCommand(combined);
+    merged.set(key, combined);
+  }
+
+  return [...merged.values()]
+    .sort((a, b) => (b.finishedAt || 0) - (a.finishedAt || 0))
+    .slice(0, MAX_HISTORY_ITEMS);
+}

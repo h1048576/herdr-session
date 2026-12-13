@@ -1,0 +1,16 @@
+{
+  "place": "none",
+  "title": "History",
+  "palette": [
+    {
+      "title": "Toggle History panel",
+      "command": "session-history.toggle",
+      "words": "history recent sessions resume"
+    },
+    {
+      "title": "Refresh History sessions",
+      "command": "session-history.refresh",
+      "words": "history recent sessions reload"
+    }
+  ]
+}
