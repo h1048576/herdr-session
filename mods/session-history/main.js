@@ -514,10 +514,7 @@ export default class SessionHistory extends View {
   }
 
   visibleItems() {
-    const recent = this.recentItems();
-    if (this.isFull) return recent;
-    if (!this.onlyResumable) return recent;
-    return recent.filter((it) => getAgentMeta(it.agent).key !== "shell");
+    return this.recentItems().filter((it) => getAgentMeta(it.agent).key !== "shell");
   }
 
   filteredFullItems() {
@@ -1835,7 +1832,7 @@ export default class SessionHistory extends View {
                 .text_size(13.5)
                 .font_medium()
                 .text_color(t.muted)
-                .child(this.query.trim() ? "没有匹配的历史会话" : "最近 30 天暂无历史会话"),
+                .child(this.query.trim() ? "没有匹配的历史会话" : "最近 30 天暂无 Agent 历史会话"),
             )
             .child(
               div()
@@ -2058,29 +2055,6 @@ export default class SessionHistory extends View {
             h_flex()
               .items_center()
               .gap(5)
-              .when(this.expanded, (el) =>
-                el.child(
-                  div()
-                    .id("history-filter-btn")
-                    .px(5)
-                    .h(18)
-                    .rounded(4)
-                    .flex()
-                    .items_center()
-                    .text_size(10.5)
-                    .text_color(this.onlyResumable ? t.foreground : t.dim)
-                    .hover((s) => s.bg(t.raised).text_color(t.foreground))
-                    .tooltip(this.onlyResumable ? "Showing agent sessions only (click for all)" : "Showing all sessions (click for agents only)")
-                    .on_click((_e, cx) => {
-                      cx.stop_propagation();
-                      this.onlyResumable = !this.onlyResumable;
-                      this.saveUi();
-                      this.syncLayoutHeight();
-                      cx.notify();
-                    })
-                    .child(this.onlyResumable ? "Agents" : "All"),
-                ),
-              )
               .child(
                 div()
                   .text_size(11.5)
@@ -2153,7 +2127,7 @@ export default class SessionHistory extends View {
                   .py(10)
                   .text_size(12)
                   .text_color(t.dim)
-                  .child(this.onlyResumable ? "No recent agent sessions." : "No recent sessions yet."),
+                  .child("No recent agent sessions."),
               ),
             )
             .when(list.length > 0, (listEl) =>
