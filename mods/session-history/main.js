@@ -29,8 +29,9 @@ import {
   checking,
 } from "herdr";
 
-import { normalizeAgentKey, buildLaunchArgs, formatDisplayResumeCommand } from "./resume.js";
+import { normalizeAgentKey, extractAlmaSession, buildLaunchArgs, formatDisplayResumeCommand } from "./resume.js";
 import {
+  SHARED_STORE,
   STORAGE_HISTORY,
   STORAGE_PARSED,
   STORAGE_DISMISSED,
@@ -61,7 +62,6 @@ const SHARED_PENDING_TAB = "sessionHistory.pendingTab";
 const SHARED_OVERLAY_OPEN = "sessionHistory.overlayOpen";
 const SHARED_FULL_OVERLAY_OPEN = "sessionHistory.fullOverlayOpen";
 const SHARED_FULL_CLOSE_SEQ = "sessionHistory.fullCloseSeq";
-const SHARED_DATA_REV = "sessionHistory.dataRev";
 const STORAGE_FULL_UI = "herdr.sessionHistory.fullUi.v1";
 
 const FULL_WIDTHS = [
@@ -105,9 +105,107 @@ function isInlineFullActive(root = layout()) {
   return stack?.active === HISTORY_VIEW_ID;
 }
 
-function bumpDataRev() {
-  if (checking()) return;
-  setShared(SHARED_DATA_REV, (Number(shared(SHARED_DATA_REV)) || 0) + 1);
+function isPlainObject(val) {
+  return Boolean(val) && typeof val === "object" && !Array.isArray(val);
+}
+
+function normalizeSharedStore(raw) {
+  const src = isPlainObject(raw) ? raw : {};
+  return {
+    rev: Number(src.rev) || 0,
+    items: Array.isArray(src.items) ? [...src.items] : [],
+    dismissed: Array.isArray(src.dismissed) ? [...src.dismissed] : [],
+    live: isPlainObject(src.live) ? { ...src.live } : {},
+    parsed: isPlainObject(src.parsed) ? { ...src.parsed } : {},
+  };
+}
+
+function sharedStorePayload(store) {
+  const n = normalizeSharedStore(store);
+  return {
+    items: n.items,
+    dismissed: n.dismissed,
+    live: n.live,
+    parsed: n.parsed,
+  };
+}
+
+function readSharedStore(allowLegacyLocalMigration = false) {
+  const current = shared(SHARED_STORE);
+  if (isPlainObject(current)) {
+    return normalizeSharedStore(current);
+  }
+  if (allowLegacyLocalMigration) {
+    return normalizeSharedStore({
+      items: loadJson(STORAGE_HISTORY, []),
+      dismissed: loadJson(STORAGE_DISMISSED, []),
+      live: loadJson(STORAGE_LIVE, {}),
+      parsed: loadJson(STORAGE_PARSED, {}),
+    });
+  }
+  return normalizeSharedStore(null);
+}
+
+function writeSharedStore(nextStore) {
+  if (checking()) return false;
+  const payload = sharedStorePayload(nextStore);
+  const current = shared(SHARED_STORE);
+  if (isPlainObject(current) && JSON.stringify(sharedStorePayload(current)) === JSON.stringify(payload)) {
+    return false;
+  }
+  const nextRev = (isPlainObject(current) ? Number(current.rev) || 0 : 0) + 1;
+  setShared(SHARED_STORE, { rev: nextRev, ...payload });
+  return true;
+}
+
+function mergeLiveEntry(base, incoming) {
+  if (!isPlainObject(base)) return isPlainObject(incoming) ? { ...incoming } : null;
+  if (!isPlainObject(incoming)) return { ...base };
+  const baseStart = Number(base.startedAt) || 0;
+  const incStart = Number(incoming.startedAt) || 0;
+  const startedAt =
+    baseStart > 0 && incStart > 0 ? Math.min(baseStart, incStart) : baseStart || incStart || 0;
+  const lastSeenAt = Math.max(Number(base.lastSeenAt) || 0, Number(incoming.lastSeenAt) || 0);
+  return {
+    address: incoming.address || base.address || "",
+    agent: incoming.agent || base.agent || null,
+    wasAgent: Boolean(base.wasAgent || incoming.wasAgent),
+    sessionId: incoming.sessionId || base.sessionId || null,
+    resumeCmd: incoming.resumeCmd || base.resumeCmd || null,
+    parsedTitle: incoming.parsedTitle || base.parsedTitle || "",
+    cwd: incoming.cwd || base.cwd || "",
+    spaceName: incoming.spaceName || base.spaceName || "",
+    tabName: incoming.tabName || base.tabName || "",
+    paneName: incoming.paneName || base.paneName || "",
+    title: incoming.title || base.title || "",
+    where: incoming.where || base.where || "",
+    startedAt,
+    lastSeenAt,
+  };
+}
+
+function trimParsedCache(parsedMap, maxEntries = 240) {
+  const next = isPlainObject(parsedMap) ? { ...parsedMap } : {};
+  const keys = Object.keys(next);
+  if (keys.length > maxEntries) {
+    keys
+      .sort((a, b) => (next[a]?.checkedAt || 0) - (next[b]?.checkedAt || 0))
+      .slice(0, keys.length - maxEntries)
+      .forEach((k) => delete next[k]);
+  }
+  return next;
+}
+
+function trimLiveCache(liveMap, maxEntries = 200) {
+  const next = isPlainObject(liveMap) ? { ...liveMap } : {};
+  const entries = Object.entries(next);
+  if (entries.length > maxEntries) {
+    entries
+      .sort((a, b) => (a[1]?.lastSeenAt || 0) - (b[1]?.lastSeenAt || 0))
+      .slice(0, entries.length - maxEntries)
+      .forEach(([k]) => delete next[k]);
+  }
+  return next;
 }
 
 function renderProgramIcon(meta, size, color) {
@@ -280,21 +378,35 @@ export default class SessionHistory extends View {
     this.query = "";
     this.searchFocused = false;
     this.agentFilter = "all";
-    this.seenDataRev = Number(shared(SHARED_DATA_REV)) || 0;
     this.seenCloseSeq = Number(shared(SHARED_FULL_CLOSE_SEQ)) || 0;
+    this.lastSharedRev = -1;
+    this.dirtyLiveAddrs = new Set();
+    this.liveFlushScheduled = false;
 
-    this.items = loadJson(STORAGE_HISTORY, []);
-    if (!Array.isArray(this.items)) this.items = [];
-    this.parsedCache = loadJson(STORAGE_PARSED, {});
-    if (!this.parsedCache || typeof this.parsedCache !== "object" || Array.isArray(this.parsedCache)) {
-      this.parsedCache = {};
+    const rawInitial = shared(SHARED_STORE);
+    const initialStore = readSharedStore(!this.isFull);
+    if (isPlainObject(rawInitial)) {
+      this.lastSharedRev = Number(rawInitial.rev) || 0;
     }
-    this.dismissed = new Set(loadJson(STORAGE_DISMISSED, []));
-    this.liveCache = loadJson(STORAGE_LIVE, {});
-    if (!this.liveCache || typeof this.liveCache !== "object" || Array.isArray(this.liveCache)) {
-      this.liveCache = {};
-    }
+    this.items = initialStore.items;
+    this.parsedCache = initialStore.parsed;
+    this.dismissed = new Set(initialStore.dismissed);
+    this.liveCache = initialStore.live;
     this.titleMap = new Map();
+
+    if (
+      !this.isFull &&
+      !checking() &&
+      !isPlainObject(shared(SHARED_STORE)) &&
+      (initialStore.items.length > 0 ||
+        initialStore.dismissed.length > 0 ||
+        Object.keys(initialStore.live).length > 0 ||
+        Object.keys(initialStore.parsed).length > 0)
+    ) {
+      writeSharedStore(initialStore);
+      const rawAfterInit = shared(SHARED_STORE);
+      if (isPlainObject(rawAfterInit)) this.lastSharedRev = Number(rawAfterInit.rev) || 0;
+    }
 
     // 3. Fullscreen view mode (inline in work-stack or overlay fallback)
     if (this.isFull) {
@@ -358,29 +470,31 @@ export default class SessionHistory extends View {
     });
   }
 
-  syncFromStorageIfNeeded() {
-    const rev = Number(shared(SHARED_DATA_REV)) || 0;
-    if (rev === this.seenDataRev) return;
-    this.seenDataRev = rev;
-
-    const loadedItems = loadJson(STORAGE_HISTORY, []);
-    if (Array.isArray(loadedItems)) this.items = loadedItems;
-    this.dismissed = new Set(loadJson(STORAGE_DISMISSED, []));
-    if (!this.isFull) {
-      const ui = loadJson(STORAGE_UI, {});
-      this.onlyResumable = Boolean(ui.onlyResumable);
+  syncFromShared() {
+    const raw = shared(SHARED_STORE);
+    if (!isPlainObject(raw)) return;
+    const rev = Number(raw.rev) || 0;
+    if (rev === this.lastSharedRev) return;
+    this.lastSharedRev = rev;
+    const store = normalizeSharedStore(raw);
+    this.items = store.items;
+    this.dismissed = new Set(store.dismissed);
+    this.parsedCache = store.parsed;
+    const nextLive = { ...store.live };
+    for (const addr of this.dirtyLiveAddrs) {
+      const local = this.liveCache[addr];
+      if (local) {
+        nextLive[addr] = mergeLiveEntry(nextLive[addr], local);
+      }
     }
+    this.liveCache = nextLive;
   }
 
-  saveUi(broadcast = false) {
+  saveUi() {
     saveJson(STORAGE_UI, {
       expanded: this.expanded,
       onlyResumable: this.onlyResumable,
     });
-    if (broadcast) {
-      bumpDataRev();
-      this.seenDataRev = Number(shared(SHARED_DATA_REV)) || this.seenDataRev;
-    }
   }
 
   saveFullUi() {
@@ -401,9 +515,7 @@ export default class SessionHistory extends View {
 
   visibleItems() {
     const recent = this.recentItems();
-    if (this.isFull) {
-      return recent.filter((it) => getAgentMeta(it.agent).key !== "shell");
-    }
+    if (this.isFull) return recent;
     if (!this.onlyResumable) return recent;
     return recent.filter((it) => getAgentMeta(it.agent).key !== "shell");
   }
@@ -598,6 +710,9 @@ export default class SessionHistory extends View {
         address: addr,
         agent: agentKey || prev?.agent || null,
         wasAgent: Boolean(agentKey || prev?.wasAgent),
+        sessionId: prev?.sessionId || null,
+        resumeCmd: prev?.resumeCmd || null,
+        parsedTitle: prev?.parsedTitle || "",
         cwd: pane?.cwd || term.last_cwd || term.cwd || prev?.cwd || "",
         spaceName: ag?.space_name || tabPair?.space?.name || prev?.spaceName || "",
         tabName: tabPair?.tab?.named ? tabPair.tab.name : (prev?.tabName || ""),
@@ -610,12 +725,19 @@ export default class SessionHistory extends View {
       if (
         !prev ||
         prev.agent !== next.agent ||
+        prev.wasAgent !== next.wasAgent ||
+        prev.sessionId !== next.sessionId ||
+        prev.resumeCmd !== next.resumeCmd ||
+        prev.parsedTitle !== next.parsedTitle ||
         prev.cwd !== next.cwd ||
+        prev.spaceName !== next.spaceName ||
         prev.paneName !== next.paneName ||
         prev.tabName !== next.tabName ||
-        prev.title !== next.title
+        prev.title !== next.title ||
+        prev.where !== next.where
       ) {
-        this.liveCache[addr] = next;
+        this.liveCache[addr] = mergeLiveEntry(prev, next);
+        this.dirtyLiveAddrs.add(addr);
         cacheDirty = true;
       }
     }
@@ -631,15 +753,29 @@ export default class SessionHistory extends View {
     this.lastLiveKey = liveKey;
 
     if (cacheDirty) {
-      // Keep live cache bounded
-      const entries = Object.entries(this.liveCache);
-      if (entries.length > 200) {
-        entries
-          .sort((a, b) => (a[1]?.lastSeenAt || 0) - (b[1]?.lastSeenAt || 0))
-          .slice(0, entries.length - 200)
-          .forEach(([k]) => delete this.liveCache[k]);
+      this.liveCache = trimLiveCache(this.liveCache, 200);
+      if (!checking() && !this.liveFlushScheduled) {
+        this.liveFlushScheduled = true;
+        cx.timer.after(300, () => {
+          this.liveFlushScheduled = false;
+          if (this.dirtyLiveAddrs.size === 0) return;
+          const flushedAddrs = [...this.dirtyLiveAddrs];
+          this.dirtyLiveAddrs.clear();
+          const store = readSharedStore(!this.isFull);
+          const mergedLive = { ...store.live };
+          for (const addr of flushedAddrs) {
+            const local = this.liveCache[addr];
+            if (local) {
+              mergedLive[addr] = mergeLiveEntry(mergedLive[addr], local);
+            }
+          }
+          const trimmedLive = trimLiveCache(mergedLive, 200);
+          this.liveCache = trimmedLive;
+          writeSharedStore({ ...store, live: trimmedLive });
+          const rawAfterFlush = shared(SHARED_STORE);
+          if (isPlainObject(rawAfterFlush)) this.lastSharedRev = Number(rawAfterFlush.rev) || 0;
+        });
       }
-      saveJson(STORAGE_LIVE, this.liveCache);
     }
 
     if (hadClosed && !checking() && !this.refreshing) {
@@ -657,31 +793,115 @@ export default class SessionHistory extends View {
         const homeDir = home();
         const platform = window()?.platform ?? "windows";
 
-        // Reload persisted state before merging so sidebar & fullscreen never overwrite each other
-        const latestDismissed = new Set(loadJson(STORAGE_DISMISSED, []));
-        this.dismissed = latestDismissed;
-        const latestStored = loadJson(STORAGE_HISTORY, []);
-        if (Array.isArray(latestStored)) this.items = latestStored;
-        const latestLive = loadJson(STORAGE_LIVE, {});
-        if (latestLive && typeof latestLive === "object" && !Array.isArray(latestLive)) {
-          this.liveCache = { ...latestLive, ...this.liveCache };
+        // Snapshot into local working copies so render() -> syncFromShared() during awaits
+        // cannot clobber in-flight parsedCache or liveCache enrichment.
+        const initialStore = readSharedStore(!this.isFull);
+        const workingParsed = { ...initialStore.parsed, ...this.parsedCache };
+        const workingLive = { ...initialStore.live };
+        for (const addr of this.dirtyLiveAddrs) {
+          const local = this.liveCache[addr];
+          if (local) {
+            workingLive[addr] = mergeLiveEntry(workingLive[addr], local);
+          }
         }
 
-        const [coreTerms, titleMap] = await Promise.all([
+        const [{ terminals: coreTerms, ok: coreFetchOk }, titleMap] = await Promise.all([
           fetchCoreTerminals(readTextFile, hc, homeDir, platform),
           loadLocalAgentTitles(readTextFile, homeDir, platform),
         ]);
         this.titleMap = titleMap;
 
+        // Enrich workingLive for active core terminals only when semantic fields actually change
+        const now = Date.now();
+        const enrichedLiveAddrs = new Set();
+        for (const t of coreTerms) {
+          if (t.state !== "live" || !t.address) continue;
+          const prev = workingLive[t.address];
+          const alma = extractAlmaSession(t.labels);
+          const coreAgent =
+            normalizeAgentKey(alma?.agent) ||
+            normalizeAgentKey(t.resumeAgent) ||
+            normalizeAgentKey(t.app) ||
+            null;
+          const coreSessionId = alma?.sessionId || t.resumeSessionId || null;
+          const coreCwd = t.cwd || t.resumeCwd || t.initialCwd || "";
+          if (!prev && !coreAgent && !coreSessionId && !t.reported) continue;
+          const nextAgent = coreAgent || prev?.agent || null;
+          const nextSessionId = coreSessionId || prev?.sessionId || null;
+          const nextWasAgent = Boolean(prev?.wasAgent || nextAgent || nextSessionId || t.reported);
+          const nextCwd = prev?.cwd || coreCwd;
+          const nextTitle = prev?.title || t.title || "";
+          const nextWhere = prev?.where || t.where || "";
+          const nextStartedAt = prev?.startedAt || t.createdAt || now;
+          const changed =
+            !prev ||
+            prev.agent !== nextAgent ||
+            prev.wasAgent !== nextWasAgent ||
+            prev.sessionId !== nextSessionId ||
+            prev.cwd !== nextCwd ||
+            prev.title !== nextTitle ||
+            prev.where !== nextWhere ||
+            prev.startedAt !== nextStartedAt;
+          if (!changed) continue;
+          workingLive[t.address] = {
+            address: t.address,
+            agent: nextAgent,
+            wasAgent: nextWasAgent,
+            sessionId: nextSessionId,
+            resumeCmd: prev?.resumeCmd || null,
+            parsedTitle: prev?.parsedTitle || "",
+            cwd: nextCwd,
+            spaceName: prev?.spaceName || "",
+            tabName: prev?.tabName || "",
+            paneName: prev?.paneName || "",
+            title: nextTitle,
+            where: nextWhere,
+            startedAt: nextStartedAt,
+            lastSeenAt: now,
+          };
+          enrichedLiveAddrs.add(t.address);
+        }
+
         const finishedTerms = coreTerms.filter((t) => t.state === "finished");
+        const rescannedAddrs = new Set();
         if (forceRescan) {
           for (const t of finishedTerms) {
-            if (t.reported || t.turn > 0) delete this.parsedCache[t.address];
+            if (t.reported || t.turn > 0) {
+              delete workingParsed[t.address];
+              rescannedAddrs.add(t.address);
+            }
           }
         }
 
-        const parsedDirty = await enrichFinishedTerminals(finishedTerms, this.parsedCache, hc, forceRescan ? 20 : 10);
-        if (parsedDirty) saveJson(STORAGE_PARSED, this.parsedCache);
+        await enrichFinishedTerminals(finishedTerms, workingParsed, hc, forceRescan ? 20 : 10);
+
+        const latestStore = readSharedStore(!this.isFull);
+        const nextDismissed = new Set(latestStore.dismissed);
+        const storedHistory = latestStore.items;
+        const nextParsed = { ...latestStore.parsed };
+        for (const addr of rescannedAddrs) {
+          delete nextParsed[addr];
+        }
+        for (const [addr, val] of Object.entries(workingParsed)) {
+          if (rescannedAddrs.has(addr) || !nextParsed[addr]) {
+            nextParsed[addr] = val;
+          }
+        }
+
+        const nextLive = { ...latestStore.live };
+        for (const addr of enrichedLiveAddrs) {
+          const enriched = workingLive[addr];
+          if (enriched) {
+            nextLive[addr] = mergeLiveEntry(nextLive[addr], enriched);
+          }
+        }
+        const flushedDirtyAddrs = [...this.dirtyLiveAddrs];
+        for (const addr of flushedDirtyAddrs) {
+          const local = this.liveCache[addr];
+          if (local) {
+            nextLive[addr] = mergeLiveEntry(nextLive[addr], local);
+          }
+        }
 
         const liveAddressSet = new Set(
           terminals()
@@ -692,18 +912,43 @@ export default class SessionHistory extends View {
           if (t.state === "live") liveAddressSet.add(t.address);
         }
 
-        this.items = buildMergedHistory({
+        const nextItems = buildMergedHistory({
           coreTerminals: coreTerms,
-          liveSnapshot: this.liveCache,
-          storedHistory: this.items,
-          parsedCache: this.parsedCache,
+          liveSnapshot: nextLive,
+          storedHistory,
+          parsedCache: nextParsed,
           titleMap: this.titleMap,
-          dismissedSet: this.dismissed,
+          dismissedSet: nextDismissed,
           liveAddressSet,
+          allowLiveFallback: coreFetchOk,
         });
-        saveJson(STORAGE_HISTORY, this.items);
-        bumpDataRev();
-        this.seenDataRev = Number(shared(SHARED_DATA_REV)) || this.seenDataRev;
+
+        const coreFinishedSet = new Set(finishedTerms.map((t) => t.address));
+        if (coreFetchOk) {
+          for (const addr of Object.keys(nextLive)) {
+            if (!liveAddressSet.has(addr) && !coreFinishedSet.has(addr)) {
+              delete nextLive[addr];
+            }
+          }
+        }
+        const trimmedLive = trimLiveCache(nextLive, 200);
+        for (const addr of flushedDirtyAddrs) {
+          this.dirtyLiveAddrs.delete(addr);
+        }
+
+        this.items = nextItems;
+        this.dismissed = nextDismissed;
+        this.liveCache = trimmedLive;
+        this.parsedCache = trimParsedCache(nextParsed, 240);
+
+        writeSharedStore({
+          items: this.items,
+          dismissed: [...this.dismissed],
+          live: this.liveCache,
+          parsed: this.parsedCache,
+        });
+        const rawAfterRefresh = shared(SHARED_STORE);
+        if (isPlainObject(rawAfterRefresh)) this.lastSharedRev = Number(rawAfterRefresh.rev) || 0;
         this.syncLayoutHeight();
       } catch {}
       this.refreshing = false;
@@ -793,13 +1038,20 @@ export default class SessionHistory extends View {
 
   dismissItem(item, cx) {
     if (!item) return;
-    this.dismissed.add(item.id);
-    if (item.address) this.dismissed.add(item.address);
-    this.items = this.items.filter((x) => x.id !== item.id);
-    saveJson(STORAGE_DISMISSED, [...this.dismissed]);
-    saveJson(STORAGE_HISTORY, this.items);
-    bumpDataRev();
-    this.seenDataRev = Number(shared(SHARED_DATA_REV)) || this.seenDataRev;
+    const store = readSharedStore(!this.isFull);
+    const dismissed = new Set(store.dismissed);
+    dismissed.add(item.id);
+    if (item.address) dismissed.add(item.address);
+    const items = store.items.filter((x) => x.id !== item.id);
+    this.dismissed = dismissed;
+    this.items = items;
+    writeSharedStore({
+      ...store,
+      items,
+      dismissed: [...dismissed],
+    });
+    const rawAfterDismiss = shared(SHARED_STORE);
+    if (isPlainObject(rawAfterDismiss)) this.lastSharedRev = Number(rawAfterDismiss.rev) || 0;
     if (this.hoveredId === item.id) this.hoveredId = null;
     if (this.selectedId === item.id) this.selectedId = null;
     this.syncLayoutHeight();
@@ -807,10 +1059,14 @@ export default class SessionHistory extends View {
   }
 
   clearDismissed(cx) {
-    this.dismissed.clear();
-    saveJson(STORAGE_DISMISSED, []);
-    bumpDataRev();
-    this.seenDataRev = Number(shared(SHARED_DATA_REV)) || this.seenDataRev;
+    const store = readSharedStore(!this.isFull);
+    this.dismissed = new Set();
+    writeSharedStore({
+      ...store,
+      dismissed: [],
+    });
+    const rawAfterClear = shared(SHARED_STORE);
+    if (isPlainObject(rawAfterClear)) this.lastSharedRev = Number(rawAfterClear.rev) || 0;
     this.refresh(cx, true);
   }
 
@@ -931,13 +1187,16 @@ export default class SessionHistory extends View {
           "mods/workspace-chrome/x.svg",
           "Remove from history",
           () => {
-            const dismissed = new Set(loadJson(STORAGE_DISMISSED, []));
+            const store = readSharedStore(false);
+            const dismissed = new Set(store.dismissed);
             dismissed.add(item.id);
             if (item.address) dismissed.add(item.address);
-            saveJson(STORAGE_DISMISSED, [...dismissed]);
-            const list = loadJson(STORAGE_HISTORY, []).filter((x) => x.id !== item.id);
-            saveJson(STORAGE_HISTORY, list);
-            bumpDataRev();
+            const items = store.items.filter((x) => x.id !== item.id);
+            writeSharedStore({
+              ...store,
+              items,
+              dismissed: [...dismissed],
+            });
             run("session-history.refresh");
           },
           true,
@@ -1285,7 +1544,7 @@ export default class SessionHistory extends View {
   }
 
   renderFullView(t, cx) {
-    this.syncFromStorageIfNeeded();
+    this.syncFromShared();
     const inline = !this.isOverlay;
 
     if (!checking()) {
@@ -1302,8 +1561,6 @@ export default class SessionHistory extends View {
         const nowActive = isInlineFullActive();
         if (nowActive && !this.wasInlineFullActive) {
           this.wasInlineFullActive = true;
-          const loaded = loadJson(STORAGE_HISTORY, []);
-          if (Array.isArray(loaded)) this.items = loaded;
           cx.spawn(async () => {
             this.handle.focus();
           });
@@ -1578,7 +1835,7 @@ export default class SessionHistory extends View {
                 .text_size(13.5)
                 .font_medium()
                 .text_color(t.muted)
-                .child(this.query.trim() ? "没有匹配的历史会话" : "最近 30 天暂无 Agent 历史会话"),
+                .child(this.query.trim() ? "没有匹配的历史会话" : "最近 30 天暂无历史会话"),
             )
             .child(
               div()
@@ -1713,7 +1970,7 @@ export default class SessionHistory extends View {
     if (props()?.preview) return this.renderPreviewDialog(t);
     if (this.isFull) return this.renderFullView(t, cx);
 
-    this.syncFromStorageIfNeeded();
+    this.syncFromShared();
     this.checkPendingTabSelect();
     this.observeLiveState(cx);
 
@@ -1817,7 +2074,7 @@ export default class SessionHistory extends View {
                     .on_click((_e, cx) => {
                       cx.stop_propagation();
                       this.onlyResumable = !this.onlyResumable;
-                      this.saveUi(true);
+                      this.saveUi();
                       this.syncLayoutHeight();
                       cx.notify();
                     })

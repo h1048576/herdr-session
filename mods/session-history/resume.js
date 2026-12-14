@@ -1,6 +1,6 @@
 // Resume command parser and builder for Herdr session history.
 
-const SAFE_ID_RE = /^[a-zA-Z0-9._:-]{4,128}$/;
+const SAFE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{3,127}$/;
 
 export function normalizeAgentKey(raw) {
   if (!raw || typeof raw !== "string") return null;
@@ -75,6 +75,154 @@ function extractPromptTitle(lines) {
   return null;
 }
 
+function stripMatchingQuotes(str) {
+  if (typeof str !== "string") return "";
+  const s = str.trim();
+  if (
+    s.length >= 2 &&
+    ((s.startsWith("'") && s.endsWith("'")) || (s.startsWith('"') && s.endsWith('"')))
+  ) {
+    return s.slice(1, -1);
+  }
+  return s;
+}
+
+function argvBinaryBasename(bin) {
+  if (typeof bin !== "string") return "";
+  const cleaned = stripMatchingQuotes(bin).replace(/[\\/]+$/, "");
+  if (!cleaned) return "";
+  const parts = cleaned.split(/[\\/]/);
+  return (parts[parts.length - 1] || "").toLowerCase().replace(/\.exe$/i, "");
+}
+
+function findArgvOptionId(args, optionNames) {
+  for (let i = 0; i < args.length; i++) {
+    const rawTok = String(args[i] ?? "");
+    for (const opt of optionNames) {
+      if (rawTok === opt) {
+        if (i + 1 < args.length) {
+          const val = stripMatchingQuotes(String(args[i + 1] ?? ""));
+          if (val && !val.startsWith("-") && SAFE_ID_RE.test(val)) {
+            return val;
+          }
+        }
+      } else if (rawTok.startsWith(`${opt}=`)) {
+        const val = stripMatchingQuotes(rawTok.slice(opt.length + 1));
+        if (val && SAFE_ID_RE.test(val)) {
+          return val;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+const CODEX_VALUE_FLAGS = new Set([
+  "-m",
+  "--model",
+  "-c",
+  "--config",
+  "-C",
+  "--cd",
+  "-p",
+  "--profile",
+  "-s",
+  "--sandbox",
+  "-a",
+  "--ask-for-approval",
+]);
+
+function findCodexResumeId(args) {
+  for (let i = 0; i < args.length; i++) {
+    if (stripMatchingQuotes(String(args[i] ?? "")).toLowerCase() !== "resume") continue;
+    for (let j = i + 1; j < args.length; j++) {
+      const rawTok = String(args[j] ?? "");
+      if (!rawTok || rawTok === "--") continue;
+      if (rawTok.startsWith("-")) {
+        if (
+          CODEX_VALUE_FLAGS.has(rawTok) &&
+          j + 1 < args.length &&
+          !String(args[j + 1] ?? "").startsWith("-")
+        ) {
+          j++;
+        }
+        continue;
+      }
+      const val = stripMatchingQuotes(rawTok);
+      if (SAFE_ID_RE.test(val)) return val;
+      break;
+    }
+  }
+  return null;
+}
+
+export function extractResumeFromArgv(argv) {
+  if (Array.isArray(argv) && argv.length > 0) {
+    const bin = argvBinaryBasename(argv[0]);
+    const rest = argv.slice(1);
+    if (bin === "droid") {
+      const sessionId = findArgvOptionId(rest, ["--resume"]);
+      return sessionId ? { agent: "droid", sessionId } : null;
+    }
+    if (bin === "claude") {
+      const sessionId = findArgvOptionId(rest, ["--resume"]);
+      return sessionId ? { agent: "claude", sessionId } : null;
+    }
+    if (bin === "agy" || bin === "antigravity") {
+      const sessionId = findArgvOptionId(rest, ["--conversation"]);
+      return sessionId ? { agent: "antigravity", sessionId } : null;
+    }
+    if (bin === "codex" || bin === "cxx") {
+      const sessionId = findCodexResumeId(rest);
+      return sessionId ? { agent: "codex", sessionId } : null;
+    }
+    if (bin === "opencode") {
+      const sessionId = findArgvOptionId(rest, ["-s", "--session"]);
+      return sessionId ? { agent: "opencode", sessionId } : null;
+    }
+  }
+
+  const argvText = Array.isArray(argv) ? argv.join(" ") : typeof argv === "string" ? argv : "";
+  if (!argvText) return null;
+
+  const droidArgv = argvText.match(
+    /(?<![\\/a-zA-Z0-9._-])droid(?:\.exe)?\s+(?:[^;&|\n]*?\s)?--resume(?:=|\s+)(['"]?)([a-zA-Z0-9][a-zA-Z0-9._:-]{3,127})\1(?=$|[\s;&|)'"])/i,
+  );
+  if (droidArgv && SAFE_ID_RE.test(droidArgv[2])) {
+    return { agent: "droid", sessionId: droidArgv[2] };
+  }
+
+  const claudeArgv = argvText.match(
+    /(?<![\\/a-zA-Z0-9._-])claude(?:\.exe)?\s+(?:[^;&|\n]*?\s)?--resume(?:=|\s+)(['"]?)([a-zA-Z0-9][a-zA-Z0-9._:-]{3,127})\1(?=$|[\s;&|)'"])/i,
+  );
+  if (claudeArgv && SAFE_ID_RE.test(claudeArgv[2])) {
+    return { agent: "claude", sessionId: claudeArgv[2] };
+  }
+
+  const agyArgv = argvText.match(
+    /(?<![\\/a-zA-Z0-9._-])(?:agy|antigravity)(?:\.exe)?\s+(?:[^;&|\n]*?\s)?--conversation(?:=|\s+)(['"]?)([a-zA-Z0-9][a-zA-Z0-9._:-]{3,127})\1(?=$|[\s;&|)'"])/i,
+  );
+  if (agyArgv && SAFE_ID_RE.test(agyArgv[2])) {
+    return { agent: "antigravity", sessionId: agyArgv[2] };
+  }
+
+  const codexArgv = argvText.match(
+    /(?<![\\/a-zA-Z0-9._-])(?:codex|cxx)(?:\.exe)?\s+(?:[^;&|\n]*?\s)?resume(?:\s+--?[a-zA-Z0-9._=-]+)*\s+(['"]?)([a-zA-Z0-9][a-zA-Z0-9._:-]{3,127})\1(?=$|[\s;&|)'"])/i,
+  );
+  if (codexArgv && SAFE_ID_RE.test(codexArgv[2])) {
+    return { agent: "codex", sessionId: codexArgv[2] };
+  }
+
+  const ocArgv = argvText.match(
+    /(?<![\\/a-zA-Z0-9._-])opencode(?:\.exe)?\s+(?:[^;&|\n]*?\s)?(?:-s|--session)(?:=|\s+)(['"]?)([a-zA-Z0-9][a-zA-Z0-9._:-]{3,127})\1(?=$|[\s;&|)'"])/i,
+  );
+  if (ocArgv && SAFE_ID_RE.test(ocArgv[2])) {
+    return { agent: "opencode", sessionId: ocArgv[2] };
+  }
+
+  return null;
+}
+
 /**
  * Inspect terminal snapshot text (`hc read <addr>`) to discover agent kind,
  * resumable session id, exact resume command, and a human-friendly title.
@@ -94,25 +242,14 @@ export function parseScreenForResume(screenText, terminalMeta = null) {
     result.sessionId = alma.sessionId;
   }
 
-  // Also inspect launch argv (e.g. a resumed tab closed before the agent printed its exit banner)
-  const argvText = Array.isArray(terminalMeta?.argv) ? terminalMeta.argv.join(" ") : "";
-  if (!result.sessionId && argvText) {
-    const agyArgv = argvText.match(/--conversation(?:=|\s+)'?([a-zA-Z0-9._-]{8,128})'?/);
-    const claudeArgv = argvText.match(/--resume(?:=|\s+)'?([a-zA-Z0-9._-]{8,128})'?/);
-    const codexArgv = argvText.match(/\b(?:codex|cxx)\b[^\n]*?\bresume\s+'?([a-zA-Z0-9._-]{8,128})'?/);
-    const ocArgv = argvText.match(/\bopencode\b[^\n]*?(?:-s|--session)(?:=|\s+)'?([a-zA-Z0-9._-]{6,128})'?/);
-    if (agyArgv && SAFE_ID_RE.test(agyArgv[1])) {
-      result.agent = "antigravity";
-      result.sessionId = agyArgv[1];
-    } else if (claudeArgv && SAFE_ID_RE.test(claudeArgv[1])) {
-      result.agent = "claude";
-      result.sessionId = claudeArgv[1];
-    } else if (codexArgv && SAFE_ID_RE.test(codexArgv[1])) {
-      result.agent = "codex";
-      result.sessionId = codexArgv[1];
-    } else if (ocArgv && SAFE_ID_RE.test(ocArgv[1])) {
-      result.agent = "opencode";
-      result.sessionId = ocArgv[1];
+  // Also inspect resume/launch argv (e.g. a resumed tab closed before the agent printed its exit banner)
+  if (!result.sessionId) {
+    const fromArgv =
+      extractResumeFromArgv(terminalMeta?.resumeArgv) ||
+      extractResumeFromArgv(terminalMeta?.argv);
+    if (fromArgv) {
+      result.agent = fromArgv.agent;
+      result.sessionId = fromArgv.sessionId;
     }
   }
 
@@ -178,6 +315,25 @@ export function parseScreenForResume(screenText, terminalMeta = null) {
     }
   }
 
+  // 4b. Droid: `droid --resume <id>`
+  if (!result.sessionId) {
+    const droidMatches = [
+      ...normalized.matchAll(
+        /(?:^|[\s$`])droid(?:\.exe)?\b[^\n]*?--resume(?:=|\s+)(['"]?)([a-zA-Z0-9][a-zA-Z0-9._:-]{3,127})\1/gi,
+      ),
+    ];
+    if (droidMatches.length > 0) {
+      const last = droidMatches[droidMatches.length - 1];
+      const sid = last[2];
+      if (SAFE_ID_RE.test(sid)) {
+        result.agent = "droid";
+        result.sessionId = sid;
+        result.resumeCmd = `droid --resume ${sid}`;
+        result.detectedFromScreen = true;
+      }
+    }
+  }
+
   // 5. Fallback agent detection from unambiguous CLI banners/prompts (never match bare directory names)
   if (!result.agent) {
     if (/\bClaude Code v\d|Resume this session with:\s*\n\s*claude\b|\bbypass permissions on \(shift\+tab|^\$\s+ccx(?:\s|$)/m.test(normalized)) {
@@ -214,6 +370,7 @@ export function formatDisplayResumeCommand(session) {
     if (agent === "claude") return `claude --dangerously-skip-permissions --resume ${sid}`;
     if (agent === "codex") return `codex resume ${sid}`;
     if (agent === "opencode") return `opencode --session ${sid}`;
+    if (agent === "droid") return `droid --resume ${sid}`;
   }
   return session?.resumeCmd || null;
 }
@@ -242,6 +399,9 @@ export function buildShellResumeSnippet(session) {
     }
     if (agent === "opencode") {
       return `opencode --session ${qid}`;
+    }
+    if (agent === "droid") {
+      return `droid --resume ${qid}`;
     }
   }
   if (session?.resumeCmd && typeof session.resumeCmd === "string") {

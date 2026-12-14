@@ -1,7 +1,14 @@
 // Session discovery, enrichment, persistence, and formatting helpers.
 
-import { normalizeAgentKey, extractAlmaSession, parseScreenForResume, formatDisplayResumeCommand } from "./resume.js";
+import {
+  normalizeAgentKey,
+  extractAlmaSession,
+  extractResumeFromArgv,
+  parseScreenForResume,
+  formatDisplayResumeCommand,
+} from "./resume.js";
 
+export const SHARED_STORE = "sessionHistory.store.v1";
 export const STORAGE_HISTORY = "herdr.sessionHistory.items.v3";
 export const STORAGE_PARSED = "herdr.sessionHistory.parsed.v3";
 export const STORAGE_DISMISSED = "herdr.sessionHistory.dismissed.v1";
@@ -204,11 +211,46 @@ export async function loadLocalAgentTitles(readTextFile, homeDir, platform) {
   return titles;
 }
 
+function extractCoreResume(t) {
+  const words = t?.resume?.words;
+  const entries = [];
+  if (words && typeof words === "object") {
+    for (const w of Object.values(words)) {
+      const rec = w?.record;
+      if (!rec || !Array.isArray(rec.argv) || rec.argv.length === 0) continue;
+      entries.push({ rec, time: Number(w.time || 0) });
+    }
+  }
+  entries.sort((a, b) => b.time - a.time);
+
+  for (const { rec } of entries) {
+    const parsed = extractResumeFromArgv(rec.argv);
+    if (parsed) {
+      return {
+        resumeArgv: rec.argv,
+        resumeCwd: rec.reported_cwd || rec.owner_cwd || "",
+        resumeAgent: parsed.agent,
+        resumeSessionId: parsed.sessionId,
+      };
+    }
+  }
+
+  const latest = entries[0]?.rec || null;
+  const fallbackParsed = extractResumeFromArgv(t?.argv);
+  return {
+    resumeArgv: latest ? latest.argv : [],
+    resumeCwd: latest ? (latest.reported_cwd || latest.owner_cwd || "") : "",
+    resumeAgent: fallbackParsed?.agent || null,
+    resumeSessionId: fallbackParsed?.sessionId || null,
+  };
+}
+
 /**
  * Read finished & live terminal records from herdr-core (terminals.json + hc ls --all).
  */
 export async function fetchCoreTerminals(readTextFile, hc, homeDir, platform) {
   const byAddr = new Map();
+  let ok = false;
 
   // 1. Try terminals.json directly (rich metadata: finished_ms, created_ms, last_cwd, labels, printed)
   const path = coreTerminalsPath(homeDir, platform);
@@ -217,26 +259,34 @@ export async function fetchCoreTerminals(readTextFile, hc, homeDir, platform) {
       const raw = await readTextFile(path);
       if (raw) {
         const doc = JSON.parse(raw);
-        const entries = Object.values(doc?.terminals ?? {});
-        for (const t of entries) {
-          if (!t?.address) continue;
-          byAddr.set(t.address, {
-            address: t.address,
-            state: t.state || "finished",
-            app: t.status?.app || null,
-            argv: Array.isArray(t.argv) ? t.argv : [],
-            reported: Boolean(t.reported),
-            turn: Number(t.turn || 0),
-            cwd: t.last_cwd || t.cwd || "",
-            initialCwd: t.cwd || "",
-            labels: t.labels || {},
-            where: t.labels?.where || "",
-            title: t.title || "",
-            name: t.name || null,
-            createdAt: Number(t.created_ms || 0),
-            finishedAt: Number(t.finished_ms || t.status_ms || t.created_ms || 0),
-            printed: Number(t.printed || 0),
-          });
+        if (doc && typeof doc === "object") {
+          ok = true;
+          const entries = Object.values(doc?.terminals ?? {});
+          for (const t of entries) {
+            if (!t?.address) continue;
+            const resumeInfo = extractCoreResume(t);
+            byAddr.set(t.address, {
+              address: t.address,
+              state: t.state || "finished",
+              app: t.status?.app || null,
+              argv: Array.isArray(t.argv) ? t.argv : [],
+              resumeArgv: resumeInfo.resumeArgv,
+              resumeCwd: resumeInfo.resumeCwd,
+              resumeAgent: resumeInfo.resumeAgent,
+              resumeSessionId: resumeInfo.resumeSessionId,
+              reported: Boolean(t.reported),
+              turn: Number(t.turn || 0),
+              cwd: t.last_cwd || resumeInfo.resumeCwd || t.cwd || "",
+              initialCwd: t.cwd || "",
+              labels: t.labels || {},
+              where: t.labels?.where || "",
+              title: t.title || "",
+              name: t.name || null,
+              createdAt: Number(t.created_ms || 0),
+              finishedAt: Number(t.finished_ms || t.status_ms || t.created_ms || 0),
+              printed: Number(t.printed || 0),
+            });
+          }
         }
       }
     } catch {}
@@ -247,41 +297,49 @@ export async function fetchCoreTerminals(readTextFile, hc, homeDir, platform) {
     const r = await hc(["ls", "--all", "--json"]);
     if (r.code === 0 && r.stdout) {
       const data = JSON.parse(r.stdout);
-      const list = Array.isArray(data?.terminals) ? data.terminals : [];
-      for (const t of list) {
-        if (!t?.address) continue;
-        const existing = byAddr.get(t.address);
-        if (existing) {
-          existing.state = t.state || existing.state;
-          if (!existing.app && t.agent && !/[\\/]|bash|zsh|fish|pwsh|cmd/i.test(t.agent)) {
-            existing.app = t.agent;
+      if (data && typeof data === "object") {
+        ok = true;
+        const list = Array.isArray(data?.terminals) ? data.terminals : [];
+        for (const t of list) {
+          if (!t?.address) continue;
+          const existing = byAddr.get(t.address);
+          if (existing) {
+            existing.state = t.state || existing.state;
+            if (!existing.app && t.agent && !/[\\/]|bash|zsh|fish|pwsh|cmd/i.test(t.agent)) {
+              existing.app = t.agent;
+            }
+            if (!existing.cwd && t.cwd) existing.cwd = t.cwd;
+            if (!existing.where && t.where) existing.where = t.where;
+            if (typeof t.turn === "number" && t.turn > existing.turn) existing.turn = t.turn;
+          } else {
+            byAddr.set(t.address, {
+              address: t.address,
+              state: t.state || "finished",
+              app: t.agent && !/[\\/]|bash|zsh|fish|pwsh|cmd/i.test(t.agent) ? t.agent : null,
+              argv: [],
+              resumeArgv: [],
+              resumeCwd: "",
+              resumeAgent: null,
+              resumeSessionId: null,
+              reported: Boolean(t.turn > 0 || (t.agent && !/[\\/]|bash|zsh|fish|pwsh|cmd/i.test(t.agent))),
+              turn: Number(t.turn || 0),
+              cwd: t.cwd || "",
+              initialCwd: t.cwd || "",
+              labels: {},
+              where: t.where || "",
+              title: "",
+              name: t.name || null,
+              createdAt: 0,
+              finishedAt: 0,
+              printed: 0,
+            });
           }
-          if (!existing.cwd && t.cwd) existing.cwd = t.cwd;
-          if (!existing.where && t.where) existing.where = t.where;
-          if (typeof t.turn === "number" && t.turn > existing.turn) existing.turn = t.turn;
-        } else {
-          byAddr.set(t.address, {
-            address: t.address,
-            state: t.state || "finished",
-            app: t.agent && !/[\\/]|bash|zsh|fish|pwsh|cmd/i.test(t.agent) ? t.agent : null,
-            reported: Boolean(t.turn > 0 || (t.agent && !/[\\/]|bash|zsh|fish|pwsh|cmd/i.test(t.agent))),
-            turn: Number(t.turn || 0),
-            cwd: t.cwd || "",
-            initialCwd: t.cwd || "",
-            labels: {},
-            where: t.where || "",
-            title: "",
-            name: t.name || null,
-            createdAt: 0,
-            finishedAt: 0,
-            printed: 0,
-          });
         }
       }
     }
   } catch {}
 
-  return [...byAddr.values()];
+  return { terminals: [...byAddr.values()], ok };
 }
 
 export function isTransientNoise(term, parsed) {
@@ -341,15 +399,29 @@ export async function enrichFinishedTerminals(finishedList, parsedCache, hc, max
 
   // Prioritize reported / agent-bearing / most recent finished terminals.
   const sorted = [...finishedList].sort((a, b) => {
-    const scoreA = (a.reported ? 2 : 0) + (a.turn > 0 ? 2 : 0) + (extractAlmaSession(a.labels) ? 3 : 0);
-    const scoreB = (b.reported ? 2 : 0) + (b.turn > 0 ? 2 : 0) + (extractAlmaSession(b.labels) ? 3 : 0);
+    const scoreA =
+      (a.reported ? 2 : 0) +
+      (a.turn > 0 ? 2 : 0) +
+      (extractAlmaSession(a.labels) ? 3 : 0) +
+      (a.resumeSessionId ? 3 : 0);
+    const scoreB =
+      (b.reported ? 2 : 0) +
+      (b.turn > 0 ? 2 : 0) +
+      (extractAlmaSession(b.labels) ? 3 : 0) +
+      (b.resumeSessionId ? 3 : 0);
     return scoreB - scoreA || (b.finishedAt || 0) - (a.finishedAt || 0);
   });
 
   for (const term of sorted) {
     if (parsedCache[term.address]) continue;
     // Skip obvious 1-line transient noise without wasting `hc read` calls
-    if (!term.reported && term.turn === 0 && !extractAlmaSession(term.labels) && term.printed <= 2) {
+    if (
+      !term.reported &&
+      term.turn === 0 &&
+      !extractAlmaSession(term.labels) &&
+      !term.resumeSessionId &&
+      term.printed <= 2
+    ) {
       parsedCache[term.address] = {
         agent: null,
         sessionId: null,
@@ -374,8 +446,8 @@ export async function enrichFinishedTerminals(finishedList, parsedCache, hc, max
     } catch {
       const alma = extractAlmaSession(term.labels);
       parsedCache[term.address] = {
-        agent: alma?.agent || null,
-        sessionId: alma?.sessionId || null,
+        agent: alma?.agent || term.resumeAgent || null,
+        sessionId: alma?.sessionId || term.resumeSessionId || null,
         resumeCmd: null,
         title: null,
         checkedAt: Date.now(),
@@ -408,6 +480,7 @@ export function buildMergedHistory({
   titleMap,
   dismissedSet,
   liveAddressSet,
+  allowLiveFallback = (coreTerminals?.length ?? 0) > 0 || (liveAddressSet?.size ?? 0) > 0,
 }) {
   const candidates = [];
 
@@ -420,8 +493,10 @@ export function buildMergedHistory({
   }
 
   // 2. Core finished terminals
+  const coreFinishedSet = new Set();
   for (const term of coreTerminals) {
     if (term.state !== "finished") continue;
+    coreFinishedSet.add(term.address);
     if (liveAddressSet.has(term.address)) continue;
     const parsed = parsedCache[term.address] || null;
     const tracked = liveSnapshot[term.address] || null;
@@ -430,10 +505,16 @@ export function buildMergedHistory({
     const agent =
       normalizeAgentKey(parsed?.agent) ||
       normalizeAgentKey(alma?.agent) ||
+      normalizeAgentKey(term.resumeAgent) ||
       normalizeAgentKey(tracked?.agent) ||
       normalizeAgentKey(term.app) ||
       null;
-    const sessionId = parsed?.sessionId || alma?.sessionId || tracked?.sessionId || null;
+    const sessionId =
+      parsed?.sessionId ||
+      alma?.sessionId ||
+      term.resumeSessionId ||
+      tracked?.sessionId ||
+      null;
 
     if (isTransientNoise(term, { agent, sessionId }) && !tracked?.wasAgent) {
       continue;
@@ -447,23 +528,62 @@ export function buildMergedHistory({
       address: term.address,
       agent: agent || "shell",
       sessionId,
-      resumeCmd: parsed?.resumeCmd || null,
-      cwd: tracked?.cwd || term.cwd || term.initialCwd || "",
+      resumeCmd: parsed?.resumeCmd || tracked?.resumeCmd || null,
+      cwd: tracked?.cwd || term.cwd || term.resumeCwd || term.initialCwd || "",
       where: term.where || tracked?.where || "",
       spaceName: tracked?.spaceName || "",
       tabName: tracked?.tabName || "",
       paneName: tracked?.paneName || "",
       rawTitle: tracked?.title || term.title || "",
-      parsedTitle: parsed?.title || "",
+      parsedTitle: parsed?.title || tracked?.parsedTitle || "",
       finishedAt: term.finishedAt || tracked?.lastSeenAt || term.createdAt || Date.now(),
       createdAt: term.createdAt || tracked?.startedAt || 0,
       turn: term.turn || 0,
-      reported: Boolean(term.reported || tracked?.wasAgent),
+      reported: Boolean(term.reported || tracked?.wasAgent || term.resumeAgent),
       hasCoreSnapshot: true,
     };
     record.title = pickSessionTitle(record, titleMap);
     record.displayCommand = formatDisplayResumeCommand(record);
     candidates.push(record);
+  }
+
+  // 2b. Live-snapshot fallback for closed agent sessions dropped by herdr-core
+  if (allowLiveFallback) {
+    for (const tracked of Object.values(liveSnapshot || {})) {
+      if (!tracked?.address) continue;
+      if (liveAddressSet.has(tracked.address) || coreFinishedSet.has(tracked.address)) continue;
+
+      const agent = normalizeAgentKey(tracked.agent);
+      const sessionId = tracked.sessionId || null;
+      const resumeCmd = tracked.resumeCmd || null;
+      if (!tracked.wasAgent && !agent && !sessionId && !resumeCmd) continue;
+
+      const id = sessionId ? `${agent || "agent"}:${sessionId}` : `term:${tracked.address}`;
+      if (dismissedSet.has(id) || dismissedSet.has(tracked.address)) continue;
+
+      const record = {
+        id,
+        address: tracked.address,
+        agent: agent || "shell",
+        sessionId,
+        resumeCmd,
+        cwd: tracked.cwd || "",
+        where: tracked.where || "",
+        spaceName: tracked.spaceName || "",
+        tabName: tracked.tabName || "",
+        paneName: tracked.paneName || "",
+        rawTitle: tracked.title || "",
+        parsedTitle: tracked.parsedTitle || "",
+        finishedAt: tracked.lastSeenAt || tracked.startedAt || Date.now(),
+        createdAt: tracked.startedAt || 0,
+        turn: 0,
+        reported: Boolean(tracked.wasAgent || agent),
+        hasCoreSnapshot: false,
+      };
+      record.title = pickSessionTitle(record, titleMap);
+      record.displayCommand = formatDisplayResumeCommand(record);
+      candidates.push(record);
+    }
   }
 
   // 3. Deduplicate: prefer sessionId key, keeping the richest / most recent record
@@ -490,14 +610,45 @@ export function buildMergedHistory({
       sessionId: newer.sessionId || older.sessionId,
       resumeCmd: newer.resumeCmd || older.resumeCmd,
       cwd: newer.cwd || older.cwd,
+      where: newer.where || older.where,
+      spaceName: newer.spaceName || older.spaceName,
+      rawTitle: newer.rawTitle || older.rawTitle,
       parsedTitle: newer.parsedTitle || older.parsedTitle,
       paneName: newer.paneName || older.paneName,
       tabName: newer.tabName || older.tabName,
+      createdAt: newer.createdAt || older.createdAt,
       hasCoreSnapshot: Boolean(newer.hasCoreSnapshot || older.hasCoreSnapshot),
     };
     combined.title = pickSessionTitle(combined, titleMap);
     combined.displayCommand = formatDisplayResumeCommand(combined);
     merged.set(key, combined);
+  }
+
+  // 3b. Collapse `term:<address>` placeholder records when another record for the same address has a sessionId
+  const sessionByAddr = new Map();
+  for (const item of merged.values()) {
+    if (!item.address || !item.sessionId) continue;
+    const prev = sessionByAddr.get(item.address);
+    if (!prev || (item.finishedAt || 0) >= (prev.finishedAt || 0)) {
+      sessionByAddr.set(item.address, item);
+    }
+  }
+  for (const [key, placeholder] of [...merged.entries()]) {
+    if (placeholder.sessionId || !placeholder.address || key !== `term:${placeholder.address}`) continue;
+    const target = sessionByAddr.get(placeholder.address);
+    if (!target) continue;
+    target.spaceName = target.spaceName || placeholder.spaceName || "";
+    target.tabName = target.tabName || placeholder.tabName || "";
+    target.paneName = target.paneName || placeholder.paneName || "";
+    target.cwd = target.cwd || placeholder.cwd || "";
+    target.where = target.where || placeholder.where || "";
+    target.rawTitle = target.rawTitle || placeholder.rawTitle || "";
+    target.parsedTitle = target.parsedTitle || placeholder.parsedTitle || "";
+    target.createdAt = target.createdAt || placeholder.createdAt || 0;
+    target.hasCoreSnapshot = Boolean(target.hasCoreSnapshot || placeholder.hasCoreSnapshot);
+    target.title = pickSessionTitle(target, titleMap);
+    target.displayCommand = formatDisplayResumeCommand(target);
+    merged.delete(key);
   }
 
   const cutoff = Date.now() - MAX_HISTORY_AGE_MS;
