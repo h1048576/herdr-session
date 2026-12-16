@@ -25,7 +25,7 @@ export function normalizeAgentKey(raw) {
   if (s === "codex" || s === "openai-codex") return "codex";
   if (s === "opencode") return "opencode";
   if (s === "gemini" || s === "gemini-cli") return "gemini";
-  if (s === "pi") return "pi";
+  if (s === "pi" || s === "pix") return "pi";
   if (s === "omp" || s === "oh-my-pi") return "omp";
   if (s === "cursor" || s === "cursor-agent") return "cursor";
   if (s === "copilot") return "copilot";
@@ -180,6 +180,10 @@ export function extractResumeFromArgv(argv) {
       const sessionId = findArgvOptionId(rest, ["-s", "--session"]);
       return sessionId ? { agent: "opencode", sessionId } : null;
     }
+    if (bin === "pi" || bin === "pix") {
+      const sessionId = findArgvOptionId(rest, ["--session", "-s"]);
+      return sessionId ? { agent: "pi", sessionId } : null;
+    }
   }
 
   const argvText = Array.isArray(argv) ? argv.join(" ") : typeof argv === "string" ? argv : "";
@@ -218,6 +222,13 @@ export function extractResumeFromArgv(argv) {
   );
   if (ocArgv && SAFE_ID_RE.test(ocArgv[2])) {
     return { agent: "opencode", sessionId: ocArgv[2] };
+  }
+
+  const piArgv = argvText.match(
+    /(?<![\\/a-zA-Z0-9._-])(?:pi|pix)(?:\.exe)?\s+(?:[^;&|\n]*?\s)?(?:--session|-s)(?:=|\s+)(['"]?)([a-zA-Z0-9][a-zA-Z0-9._:-]{3,127})\1(?=$|[\s;&|)'"])/i,
+  );
+  if (piArgv && SAFE_ID_RE.test(piArgv[2])) {
+    return { agent: "pi", sessionId: piArgv[2] };
   }
 
   return null;
@@ -334,6 +345,25 @@ export function parseScreenForResume(screenText, terminalMeta = null) {
     }
   }
 
+  // 4c. Pi: `pi --session <id>` or `pi -s <id>`
+  if (!result.sessionId) {
+    const piMatches = [
+      ...normalized.matchAll(
+        /(?:^|[\s$`])(?:pi|pix)(?:\.exe)?\b[^\n]*?(?:--session|-s)(?:=|\s+)(['"]?)([a-zA-Z0-9][a-zA-Z0-9._:-]{3,127})\1/gi,
+      ),
+    ];
+    if (piMatches.length > 0) {
+      const last = piMatches[piMatches.length - 1];
+      const sid = last[2];
+      if (SAFE_ID_RE.test(sid)) {
+        result.agent = "pi";
+        result.sessionId = sid;
+        result.resumeCmd = `pi --session ${sid}`;
+        result.detectedFromScreen = true;
+      }
+    }
+  }
+
   // 5. Fallback agent detection from unambiguous CLI banners/prompts (never match bare directory names)
   if (!result.agent) {
     if (/\bClaude Code v\d|Resume this session with:\s*\n\s*claude\b|\bbypass permissions on \(shift\+tab|^\$\s+ccx(?:\s|$)/m.test(normalized)) {
@@ -347,6 +377,9 @@ export function parseScreenForResume(screenText, terminalMeta = null) {
       result.detectedFromScreen = true;
     } else if (/^\$\s+(?:ocx|opencode)(?:\s|$)/m.test(normalized)) {
       result.agent = "opencode";
+      result.detectedFromScreen = true;
+    } else if (/^\$\s+(?:pix|pi)(?:\s|$)/m.test(normalized)) {
+      result.agent = "pi";
       result.detectedFromScreen = true;
     } else if (/^\$\s+gemini(?:\s|$)/m.test(normalized)) {
       result.agent = "gemini";
@@ -371,6 +404,7 @@ export function formatDisplayResumeCommand(session) {
     if (agent === "codex") return `codex resume ${sid}`;
     if (agent === "opencode") return `opencode --session ${sid}`;
     if (agent === "droid") return `droid --resume ${sid}`;
+    if (agent === "pi") return `pi --session ${sid}`;
   }
   return session?.resumeCmd || null;
 }
@@ -402,6 +436,9 @@ export function buildShellResumeSnippet(session) {
     }
     if (agent === "droid") {
       return `droid --resume ${qid}`;
+    }
+    if (agent === "pi") {
+      return `pi --session ${qid}`;
     }
   }
   if (session?.resumeCmd && typeof session.resumeCmd === "string") {

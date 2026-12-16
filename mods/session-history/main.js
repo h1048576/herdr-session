@@ -4,7 +4,7 @@
 // and resumes them in a new tab on click.
 
 import { View, div, image, svg } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, Scrollbar } from "gpui-base";
 import {
   agents,
   panes,
@@ -12,6 +12,7 @@ import {
   terminals,
   focused,
   home,
+  appHome,
   hc,
   exec,
   readTextFile,
@@ -32,11 +33,14 @@ import {
 import { normalizeAgentKey, extractAlmaSession, buildLaunchArgs, formatDisplayResumeCommand } from "./resume.js";
 import {
   SHARED_STORE,
+  SHARED_LOCAL_STORE,
   STORAGE_HISTORY,
   STORAGE_PARSED,
   STORAGE_DISMISSED,
   STORAGE_LIVE,
   STORAGE_UI,
+  MAX_VISIBLE_HISTORY_ITEMS,
+  MAX_MERGED_HISTORY_ITEMS,
   MAX_HISTORY_AGE_MS,
   getAgentMeta,
   loadJson,
@@ -45,8 +49,10 @@ import {
   formatCwd,
   folderBasename,
   loadLocalAgentTitles,
+  fetchLocalAgentSessions,
   fetchCoreTerminals,
   enrichFinishedTerminals,
+  filterHerdrPersistedItems,
   buildMergedHistory,
 } from "./sessions.js";
 
@@ -58,10 +64,13 @@ const HISTORY_VIEW_ID = "history-view";
 const COLLAPSED_HEIGHT = 37;
 const MAX_EXPANDED_HEIGHT = 268;
 const ROW_HEIGHT = 46;
+const SIDEBAR_MAX_ITEMS = 40;
+const LOCAL_SCAN_INTERVAL_MS = 60000;
 const SHARED_PENDING_TAB = "sessionHistory.pendingTab";
 const SHARED_OVERLAY_OPEN = "sessionHistory.overlayOpen";
 const SHARED_FULL_OVERLAY_OPEN = "sessionHistory.fullOverlayOpen";
 const SHARED_FULL_CLOSE_SEQ = "sessionHistory.fullCloseSeq";
+const SHARED_DIR_FILTER = "sessionHistory.dirFilter.v1";
 const STORAGE_FULL_UI = "herdr.sessionHistory.fullUi.v1";
 
 const FULL_WIDTHS = [
@@ -158,6 +167,55 @@ function writeSharedStore(nextStore) {
   return true;
 }
 
+function normalizeLocalStore(raw) {
+  const src = isPlainObject(raw) ? raw : {};
+  return {
+    rev: Number(src.rev) || 0,
+    scannedAt: Number(src.scannedAt) || 0,
+    sessions: Array.isArray(src.sessions) ? [...src.sessions] : [],
+  };
+}
+
+function readLocalStore() {
+  return normalizeLocalStore(shared(SHARED_LOCAL_STORE));
+}
+
+function readDirFilter() {
+  const raw = shared(SHARED_DIR_FILTER);
+  if (!Array.isArray(raw)) return new Set();
+  return new Set(raw.filter((k) => typeof k === "string" && k.length > 0));
+}
+
+function writeDirFilter(dirSet) {
+  if (checking()) return false;
+  const next = [...new Set([...(dirSet || [])].filter((k) => typeof k === "string" && k.length > 0))].sort();
+  const prevRaw = shared(SHARED_DIR_FILTER);
+  const prev = Array.isArray(prevRaw) ? [...prevRaw].sort() : [];
+  if (JSON.stringify(prev) === JSON.stringify(next)) return false;
+  setShared(SHARED_DIR_FILTER, next);
+  return true;
+}
+
+function writeLocalStore(sessions, scannedAt) {
+  if (checking()) return false;
+  const nextSessions = Array.isArray(sessions) ? sessions : [];
+  const current = shared(SHARED_LOCAL_STORE);
+  if (
+    isPlainObject(current) &&
+    Array.isArray(current.sessions) &&
+    JSON.stringify(current.sessions) === JSON.stringify(nextSessions)
+  ) {
+    return false;
+  }
+  const nextRev = (isPlainObject(current) ? Number(current.rev) || 0 : 0) + 1;
+  setShared(SHARED_LOCAL_STORE, {
+    rev: nextRev,
+    scannedAt: Number(scannedAt) || Date.now(),
+    sessions: nextSessions,
+  });
+  return true;
+}
+
 function mergeLiveEntry(base, incoming) {
   if (!isPlainObject(base)) return isPlainObject(incoming) ? { ...incoming } : null;
   if (!isPlainObject(incoming)) return { ...base };
@@ -237,17 +295,26 @@ function pad2(n) {
   return String(n).padStart(2, "0");
 }
 
-function formatExactTime(ts, now) {
-  if (!Number.isFinite(ts) || ts <= 0) return "";
-  const d = new Date(ts);
+function makeTimeContext(now) {
   const nowDate = new Date(now);
-  const hhmm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
   const startOfToday = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate()).getTime();
-  const startOfYesterday = startOfToday - 86400000;
-  if (ts >= startOfToday) return hhmm;
-  if (ts >= startOfYesterday) return `昨天 ${hhmm}`;
+  return {
+    now,
+    year: nowDate.getFullYear(),
+    startOfToday,
+    startOfYesterday: startOfToday - 86400000,
+  };
+}
+
+function formatExactTime(ts, timeCtx) {
+  if (!Number.isFinite(ts) || ts <= 0) return "";
+  const ctx = typeof timeCtx === "number" ? makeTimeContext(timeCtx) : timeCtx;
+  const d = new Date(ts);
+  const hhmm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  if (ts >= ctx.startOfToday) return hhmm;
+  if (ts >= ctx.startOfYesterday) return `昨天 ${hhmm}`;
   const md = `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
-  if (d.getFullYear() === nowDate.getFullYear()) return `${md} ${hhmm}`;
+  if (d.getFullYear() === ctx.year) return `${md} ${hhmm}`;
   return `${d.getFullYear()}-${md} ${hhmm}`;
 }
 
@@ -269,10 +336,10 @@ function groupHistoryByDirectory(items, homeDir) {
   const byDir = new Map();
 
   for (const item of items) {
-    const key = normalizeDirGroupKey(item.cwd, homeDir);
+    const key = item._dirKey || normalizeDirGroupKey(item.cwd, homeDir);
     let group = byDir.get(key);
     if (!group) {
-      const displayDir = formatFullCwd(item.cwd, homeDir);
+      const displayDir = item._displayDir !== undefined ? item._displayDir : formatFullCwd(item.cwd, homeDir);
       const isUnknown = key === "__unknown__";
       const name = isUnknown ? "未记录目录" : (displayDir === "~" ? "~" : folderBasename(displayDir) || displayDir);
       const subPath = isUnknown ? "未记录路径" : (displayDir === "~" ? (homeDir || "~") : displayDir);
@@ -318,6 +385,12 @@ function copyTextToClipboard(text, platform) {
   }
 }
 
+function storeDataSignature(herdrItems, dismissed) {
+  const hPart = (herdrItems || []).map((x) => `${x?.id || ""}:${x?.finishedAt || 0}`).join(",");
+  const dPart = (dismissed || []).join(",");
+  return `${hPart}|${dPart}`;
+}
+
 export default class SessionHistory extends View {
   init(_props, cx) {
     const p = props() ?? _props ?? {};
@@ -355,6 +428,47 @@ export default class SessionHistory extends View {
       return;
     }
 
+    // 2b. Directory filter & batch-delete popup mode
+    if (p.dirFilter) {
+      this.isDirFilter = true;
+      this.handle = cx.focus_handle();
+      this.dirQuery = "";
+      this.dirSearchFocused = false;
+      this.confirmDeleteKey = null;
+      this.confirmTimerSeq = 0;
+      this.lastSharedRev = -1;
+      this.lastSharedDataSig = "";
+      this.lastLocalRev = -1;
+      this.lastLocalScanAt = 0;
+      this.dirtyLiveAddrs = new Set();
+      this.herdrItems = [];
+      this.localSessions = [];
+      this.parsedCache = {};
+      this.dismissed = new Set();
+      this.liveCache = {};
+      this.titleMap = new Map();
+      this.items = [];
+      this.cachedVisibleItems = [];
+      this.cachedAllDirGroups = [];
+      this.cachedDirCountsAll = new Map();
+      this.syncFromShared();
+      this.dirSearchInput = InputState.new({ placeholder: "筛选目录名或路径" });
+      this.dirSearchInput.on("change", (_e, cx) => {
+        this.dirQuery = this.dirSearchInput.value();
+        cx.notify();
+      });
+      this.dirSearchInput.on("focus", (_e, cx) => {
+        this.dirSearchFocused = true;
+        cx.notify();
+      });
+      this.dirSearchInput.on("blur", (_e, cx) => {
+        this.dirSearchFocused = false;
+        cx.notify();
+      });
+      this.handle.focus();
+      return;
+    }
+
     this.isOverlay = Boolean(p.overlay);
     this.isFull = Boolean(this.isOverlay || p.role === "full");
 
@@ -378,8 +492,13 @@ export default class SessionHistory extends View {
     this.query = "";
     this.searchFocused = false;
     this.agentFilter = "all";
+    this.confirmDeleteKey = null;
+    this.confirmTimerSeq = 0;
     this.seenCloseSeq = Number(shared(SHARED_FULL_CLOSE_SEQ)) || 0;
     this.lastSharedRev = -1;
+    this.lastSharedDataSig = "";
+    this.lastLocalRev = -1;
+    this.lastLocalScanAt = 0;
     this.dirtyLiveAddrs = new Set();
     this.liveFlushScheduled = false;
 
@@ -388,22 +507,35 @@ export default class SessionHistory extends View {
     if (isPlainObject(rawInitial)) {
       this.lastSharedRev = Number(rawInitial.rev) || 0;
     }
-    this.items = initialStore.items;
+    const rawLocalInitial = shared(SHARED_LOCAL_STORE);
+    const initialLocal = normalizeLocalStore(rawLocalInitial);
+    if (isPlainObject(rawLocalInitial)) {
+      this.lastLocalRev = Number(rawLocalInitial.rev) || 0;
+    }
+    this.herdrItems = filterHerdrPersistedItems(initialStore.items);
+    this.lastSharedDataSig = storeDataSignature(this.herdrItems, initialStore.dismissed);
+    this.localSessions = initialLocal.sessions;
+    this.lastLocalScanAt = initialLocal.scannedAt;
     this.parsedCache = initialStore.parsed;
     this.dismissed = new Set(initialStore.dismissed);
     this.liveCache = initialStore.live;
     this.titleMap = new Map();
+    this.items = [];
+    this.cachedVisibleItems = [];
+    this.cachedAllDirGroups = [];
+    this.cachedDirCountsAll = new Map();
+    this.rebuildMergedItems();
 
     if (
       !this.isFull &&
       !checking() &&
       !isPlainObject(shared(SHARED_STORE)) &&
-      (initialStore.items.length > 0 ||
+      (this.herdrItems.length > 0 ||
         initialStore.dismissed.length > 0 ||
         Object.keys(initialStore.live).length > 0 ||
         Object.keys(initialStore.parsed).length > 0)
     ) {
-      writeSharedStore(initialStore);
+      writeSharedStore({ ...initialStore, items: this.herdrItems });
       const rawAfterInit = shared(SHARED_STORE);
       if (isPlainObject(rawAfterInit)) this.lastSharedRev = Number(rawAfterInit.rev) || 0;
     }
@@ -470,24 +602,117 @@ export default class SessionHistory extends View {
     });
   }
 
-  syncFromShared() {
-    const raw = shared(SHARED_STORE);
-    if (!isPlainObject(raw)) return;
-    const rev = Number(raw.rev) || 0;
-    if (rev === this.lastSharedRev) return;
-    this.lastSharedRev = rev;
-    const store = normalizeSharedStore(raw);
-    this.items = store.items;
-    this.dismissed = new Set(store.dismissed);
-    this.parsedCache = store.parsed;
-    const nextLive = { ...store.live };
-    for (const addr of this.dirtyLiveAddrs) {
-      const local = this.liveCache[addr];
-      if (local) {
-        nextLive[addr] = mergeLiveEntry(nextLive[addr], local);
+  updateDerivedCaches(items) {
+    const homeDir = home();
+    const cutoff = Date.now() - MAX_HISTORY_AGE_MS;
+    const list = Array.isArray(items) ? items : [];
+    const dirCountsAll = new Map();
+    const visible = [];
+
+    for (const item of list) {
+      if (!item) continue;
+      if (item.finishedAt && item.finishedAt < cutoff) continue;
+      const meta = getAgentMeta(item.agent);
+      if (meta.key === "shell") continue;
+      const displayDir = formatFullCwd(item.cwd, homeDir);
+      const dirKey = displayDir ? displayDir.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase() || "__unknown__" : "__unknown__";
+      const displayCmd = item.displayCommand || formatDisplayResumeCommand(item) || "";
+      item._agentMeta = meta;
+      item._displayDir = displayDir;
+      item._dirKey = dirKey;
+      item._displayCmd = displayCmd;
+      item._searchHay = [
+        item.title,
+        item.cwd,
+        meta.name,
+        meta.key,
+        item.sessionId,
+        displayCmd,
+        item.spaceName,
+        item.tabName,
+        item.paneName,
+      ]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+
+      dirCountsAll.set(dirKey, (dirCountsAll.get(dirKey) || 0) + 1);
+      if (visible.length < MAX_VISIBLE_HISTORY_ITEMS) {
+        visible.push(item);
       }
     }
-    this.liveCache = nextLive;
+
+    this.items = list;
+    this.cachedVisibleItems = visible;
+    this.cachedDirCountsAll = dirCountsAll;
+    this.cachedAllDirGroups = groupHistoryByDirectory(visible, homeDir);
+  }
+
+  rebuildMergedItems() {
+    const liveAddressSet = new Set(
+      (terminals() || [])
+        .filter((t) => t.state === "live")
+        .map((t) => t.address),
+    );
+    const merged = buildMergedHistory({
+      coreTerminals: [],
+      liveSnapshot: {},
+      storedHistory: this.herdrItems,
+      parsedCache: this.parsedCache,
+      titleMap: this.titleMap,
+      dismissedSet: this.dismissed,
+      liveAddressSet,
+      localAgentSessions: this.localSessions,
+      maxItems: MAX_MERGED_HISTORY_ITEMS,
+      allowLiveFallback: false,
+    });
+    this.updateDerivedCaches(merged);
+  }
+
+  syncFromShared() {
+    let changed = false;
+
+    const raw = shared(SHARED_STORE);
+    if (isPlainObject(raw)) {
+      const rev = Number(raw.rev) || 0;
+      if (rev !== this.lastSharedRev) {
+        this.lastSharedRev = rev;
+        const store = normalizeSharedStore(raw);
+        const nextHerdr = filterHerdrPersistedItems(store.items);
+        const nextSig = storeDataSignature(nextHerdr, store.dismissed);
+        this.parsedCache = store.parsed;
+        const nextLive = { ...store.live };
+        for (const addr of this.dirtyLiveAddrs) {
+          const local = this.liveCache[addr];
+          if (local) {
+            nextLive[addr] = mergeLiveEntry(nextLive[addr], local);
+          }
+        }
+        this.liveCache = nextLive;
+        if (nextSig !== this.lastSharedDataSig) {
+          this.lastSharedDataSig = nextSig;
+          this.herdrItems = nextHerdr;
+          this.dismissed = new Set(store.dismissed);
+          changed = true;
+        }
+      }
+    }
+
+    const rawLocal = shared(SHARED_LOCAL_STORE);
+    if (isPlainObject(rawLocal)) {
+      const localRev = Number(rawLocal.rev) || 0;
+      if (localRev !== this.lastLocalRev) {
+        this.lastLocalRev = localRev;
+        const localStore = normalizeLocalStore(rawLocal);
+        this.localSessions = localStore.sessions;
+        this.lastLocalScanAt = Math.max(this.lastLocalScanAt, localStore.scannedAt);
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      this.rebuildMergedItems();
+    }
   }
 
   saveUi() {
@@ -514,34 +739,22 @@ export default class SessionHistory extends View {
   }
 
   visibleItems() {
-    return this.recentItems().filter((it) => getAgentMeta(it.agent).key !== "shell");
+    return this.cachedVisibleItems || [];
   }
 
-  filteredFullItems() {
+  filteredFullItems(selectedDirs = null, homeDir = home()) {
     let list = this.visibleItems();
+    if (selectedDirs && selectedDirs.size > 0) {
+      list = list.filter((it) => selectedDirs.has(it._dirKey || normalizeDirGroupKey(it.cwd, homeDir)));
+    }
     if (this.agentFilter && this.agentFilter !== "all") {
-      list = list.filter((it) => getAgentMeta(it.agent).key === this.agentFilter);
+      list = list.filter((it) => (it._agentMeta || getAgentMeta(it.agent)).key === this.agentFilter);
     }
     const q = this.query.trim().toLowerCase();
     if (!q) return list;
     const tokens = q.split(/\s+/).filter(Boolean);
     return list.filter((it) => {
-      const meta = getAgentMeta(it.agent);
-      const displayCmd = it.displayCommand || formatDisplayResumeCommand(it) || "";
-      const hay = [
-        it.title,
-        it.cwd,
-        meta.name,
-        meta.key,
-        it.sessionId,
-        displayCmd,
-        it.spaceName,
-        it.tabName,
-        it.paneName,
-      ]
-        .filter(Boolean)
-        .join(" ")
-        .toLowerCase();
+      const hay = it._searchHay || "";
       return tokens.every((tok) => hay.includes(tok));
     });
   }
@@ -554,7 +767,7 @@ export default class SessionHistory extends View {
   }
 
   syncLayoutHeight() {
-    if (checking() || this.isFull) return;
+    if (checking() || this.isFull || this.isDirFilter) return;
     const block = findNode(layout(), BLOCK_ID);
     if (!block) return;
     const target = this.desiredHeight();
@@ -568,7 +781,11 @@ export default class SessionHistory extends View {
       this.searchInput.release();
       this.searchInput = null;
     }
-    if (props()?.contextMenu || props()?.preview) {
+    if (this.dirSearchInput) {
+      this.dirSearchInput.release();
+      this.dirSearchInput = null;
+    }
+    if (props()?.contextMenu || props()?.preview || props()?.dirFilter) {
       setShared(SHARED_OVERLAY_OPEN, false);
     }
     if (this.isOverlay) {
@@ -788,6 +1005,7 @@ export default class SessionHistory extends View {
     cx.spawn(async (cx) => {
       try {
         const homeDir = home();
+        const appHomeDir = appHome();
         const platform = window()?.platform ?? "windows";
 
         // Snapshot into local working copies so render() -> syncFromShared() during awaits
@@ -802,11 +1020,38 @@ export default class SessionHistory extends View {
           }
         }
 
-        const [{ terminals: coreTerms, ok: coreFetchOk }, titleMap] = await Promise.all([
+        const currentLocal = readLocalStore();
+        const effectiveLastScanAt = Math.max(this.lastLocalScanAt, currentLocal.scannedAt);
+        const existingLocalSessions =
+          currentLocal.sessions.length > 0 ? currentLocal.sessions : this.localSessions;
+        const hasIgnoredLocal = existingLocalSessions.some((s) => /git-commit/i.test(String(s?.title || "")));
+        const shouldScanLocal =
+          forceRescan ||
+          existingLocalSessions.length === 0 ||
+          existingLocalSessions.length > MAX_MERGED_HISTORY_ITEMS ||
+          hasIgnoredLocal ||
+          Date.now() - effectiveLastScanAt >= LOCAL_SCAN_INTERVAL_MS;
+
+        const [{ terminals: coreTerms, ok: coreFetchOk }, titleMap, localRes] = await Promise.all([
           fetchCoreTerminals(readTextFile, hc, homeDir, platform),
           loadLocalAgentTitles(readTextFile, homeDir, platform),
+          shouldScanLocal
+            ? fetchLocalAgentSessions(exec, appHomeDir, homeDir, platform)
+            : Promise.resolve(null),
         ]);
         this.titleMap = titleMap;
+
+        let activeLocalSessions = existingLocalSessions;
+        if (localRes?.ok) {
+          activeLocalSessions = localRes.sessions;
+          this.localSessions = localRes.sessions;
+          this.lastLocalScanAt = localRes.scannedAt || Date.now();
+          writeLocalStore(localRes.sessions, this.lastLocalScanAt);
+          const rawLocalAfter = shared(SHARED_LOCAL_STORE);
+          if (isPlainObject(rawLocalAfter)) {
+            this.lastLocalRev = Number(rawLocalAfter.rev) || 0;
+          }
+        }
 
         // Enrich workingLive for active core terminals only when semantic fields actually change
         const now = Date.now();
@@ -909,16 +1154,19 @@ export default class SessionHistory extends View {
           if (t.state === "live") liveAddressSet.add(t.address);
         }
 
-        const nextItems = buildMergedHistory({
+        const nextMerged = buildMergedHistory({
           coreTerminals: coreTerms,
           liveSnapshot: nextLive,
-          storedHistory,
+          storedHistory: filterHerdrPersistedItems(storedHistory),
           parsedCache: nextParsed,
           titleMap: this.titleMap,
           dismissedSet: nextDismissed,
           liveAddressSet,
+          localAgentSessions: activeLocalSessions,
+          maxItems: MAX_MERGED_HISTORY_ITEMS,
           allowLiveFallback: coreFetchOk,
         });
+        const nextHerdrItems = filterHerdrPersistedItems(nextMerged);
 
         const coreFinishedSet = new Set(finishedTerms.map((t) => t.address));
         if (coreFetchOk) {
@@ -933,13 +1181,15 @@ export default class SessionHistory extends View {
           this.dirtyLiveAddrs.delete(addr);
         }
 
-        this.items = nextItems;
+        this.herdrItems = nextHerdrItems;
         this.dismissed = nextDismissed;
+        this.lastSharedDataSig = storeDataSignature(this.herdrItems, [...this.dismissed]);
+        this.updateDerivedCaches(nextMerged);
         this.liveCache = trimmedLive;
         this.parsedCache = trimParsedCache(nextParsed, 240);
 
         writeSharedStore({
-          items: this.items,
+          items: this.herdrItems,
           dismissed: [...this.dismissed],
           live: this.liveCache,
           parsed: this.parsedCache,
@@ -1039,16 +1289,20 @@ export default class SessionHistory extends View {
     const dismissed = new Set(store.dismissed);
     dismissed.add(item.id);
     if (item.address) dismissed.add(item.address);
-    const items = store.items.filter((x) => x.id !== item.id);
+    const herdrItems = filterHerdrPersistedItems(store.items).filter(
+      (x) => x.id !== item.id && (!item.address || x.address !== item.address),
+    );
     this.dismissed = dismissed;
-    this.items = items;
+    this.herdrItems = herdrItems;
+    this.lastSharedDataSig = storeDataSignature(herdrItems, [...dismissed]);
     writeSharedStore({
       ...store,
-      items,
+      items: herdrItems,
       dismissed: [...dismissed],
     });
     const rawAfterDismiss = shared(SHARED_STORE);
     if (isPlainObject(rawAfterDismiss)) this.lastSharedRev = Number(rawAfterDismiss.rev) || 0;
+    this.rebuildMergedItems();
     if (this.hoveredId === item.id) this.hoveredId = null;
     if (this.selectedId === item.id) this.selectedId = null;
     this.syncLayoutHeight();
@@ -1058,13 +1312,118 @@ export default class SessionHistory extends View {
   clearDismissed(cx) {
     const store = readSharedStore(!this.isFull);
     this.dismissed = new Set();
+    this.lastSharedDataSig = storeDataSignature(this.herdrItems, []);
     writeSharedStore({
       ...store,
       dismissed: [],
     });
     const rawAfterClear = shared(SHARED_STORE);
     if (isPlainObject(rawAfterClear)) this.lastSharedRev = Number(rawAfterClear.rev) || 0;
+    this.rebuildMergedItems();
     this.refresh(cx, true);
+  }
+
+  armConfirmDelete(key, cx) {
+    this.confirmDeleteKey = key;
+    const seq = (this.confirmTimerSeq = (this.confirmTimerSeq || 0) + 1);
+    cx.notify();
+    if (!checking()) {
+      cx.timer.after(4000, (cx) => {
+        if (this.confirmTimerSeq === seq && this.confirmDeleteKey === key) {
+          this.confirmDeleteKey = null;
+          cx.notify();
+        }
+      });
+    }
+  }
+
+  buildDirCountMap(homeDir = home()) {
+    if (this.cachedDirCountsAll) return this.cachedDirCountsAll;
+    const counts = new Map();
+    for (const it of this.recentItems()) {
+      if ((it._agentMeta || getAgentMeta(it.agent)).key === "shell") continue;
+      const k = it._dirKey || normalizeDirGroupKey(it.cwd, homeDir);
+      counts.set(k, (counts.get(k) || 0) + 1);
+    }
+    return counts;
+  }
+
+  collectItemsForDirs(dirKeys, homeDir = home()) {
+    if (!dirKeys || dirKeys.size === 0) return [];
+    return this.recentItems().filter(
+      (it) =>
+        (it._agentMeta || getAgentMeta(it.agent)).key !== "shell" &&
+        dirKeys.has(it._dirKey || normalizeDirGroupKey(it.cwd, homeDir)),
+    );
+  }
+
+  dismissByDirKeys(dirKeys, homeDir, cx) {
+    if (!dirKeys || dirKeys.size === 0) return;
+    const targets = this.collectItemsForDirs(dirKeys, homeDir);
+    if (targets.length === 0) {
+      this.confirmDeleteKey = null;
+      cx?.notify?.();
+      return;
+    }
+
+    const store = readSharedStore(!this.isFull && !this.isDirFilter);
+    const dismissed = new Set(store.dismissed);
+    const targetIds = new Set();
+    const targetAddrs = new Set();
+    for (const item of targets) {
+      dismissed.add(item.id);
+      targetIds.add(item.id);
+      if (item.address) {
+        dismissed.add(item.address);
+        targetAddrs.add(item.address);
+      }
+    }
+
+    const herdrItems = filterHerdrPersistedItems(store.items).filter(
+      (x) => !targetIds.has(x.id) && (!x.address || !targetAddrs.has(x.address)),
+    );
+    this.dismissed = dismissed;
+    this.herdrItems = herdrItems;
+    this.lastSharedDataSig = storeDataSignature(herdrItems, [...dismissed]);
+    writeSharedStore({
+      ...store,
+      items: herdrItems,
+      dismissed: [...dismissed],
+    });
+    const rawAfterDismiss = shared(SHARED_STORE);
+    if (isPlainObject(rawAfterDismiss)) this.lastSharedRev = Number(rawAfterDismiss.rev) || 0;
+
+    // Drop deleted directories from active dir filter so the board doesn't show empty stale selection
+    const curFilter = readDirFilter();
+    let filterChanged = false;
+    for (const k of dirKeys) {
+      if (curFilter.delete(k)) filterChanged = true;
+    }
+    if (filterChanged) writeDirFilter(curFilter);
+
+    this.confirmDeleteKey = null;
+    this.rebuildMergedItems();
+    if (this.hoveredId && targetIds.has(this.hoveredId)) this.hoveredId = null;
+    if (this.selectedId && targetIds.has(this.selectedId)) this.selectedId = null;
+    this.syncLayoutHeight();
+    notify({
+      title: "已按目录批量删除",
+      body: `已移除 ${targets.length} 条会话（可点击「恢复已隐藏」撤销）`,
+      level: "info",
+      timeout: 3500,
+    });
+    cx?.notify?.();
+  }
+
+  openDirFilterPopup() {
+    setShared(SHARED_OVERLAY_OPEN, true);
+    openOverlay({
+      mod: "session-history",
+      kind: "popup",
+      width: 370,
+      height: 460,
+      props: { dirFilter: true },
+    });
   }
 
   openPreview(item) {
@@ -1188,7 +1547,9 @@ export default class SessionHistory extends View {
             const dismissed = new Set(store.dismissed);
             dismissed.add(item.id);
             if (item.address) dismissed.add(item.address);
-            const items = store.items.filter((x) => x.id !== item.id);
+            const items = filterHerdrPersistedItems(store.items).filter(
+              (x) => x.id !== item.id && (!item.address || x.address !== item.address),
+            );
             writeSharedStore({
               ...store,
               items,
@@ -1309,16 +1670,16 @@ export default class SessionHistory extends View {
 
   // ---------- Fullscreen History view (Tasks-style multi-column board by sorted directory, 3 column widths, no folding) ----------
 
-  renderFullCard(item, t, now, platform) {
-    const meta = getAgentMeta(item.agent);
+  renderFullCard(item, t, timeCtx, platform) {
+    const meta = item._agentMeta || getAgentMeta(item.agent);
     const pic = renderProgramIcon(meta, 11, meta.key === "shell" ? t.dim : (t.working ?? t.accent));
-    const age = item.finishedAt ? formatDuration(now - item.finishedAt) : "";
-    const exactTime = item.finishedAt ? formatExactTime(item.finishedAt, now) : "";
+    const age = item.finishedAt ? formatDuration(timeCtx.now - item.finishedAt) : "";
+    const exactTime = item.finishedAt ? formatExactTime(item.finishedAt, timeCtx) : "";
     const hovered = this.hoveredId === item.id;
     const selected = this.selectedId === item.id;
     const showActions = hovered || selected;
     const resumable = Boolean(item.sessionId || item.resumeCmd);
-    const displayCmd = item.displayCommand || formatDisplayResumeCommand(item);
+    const displayCmd = item._displayCmd !== undefined ? item._displayCmd : (item.displayCommand || formatDisplayResumeCommand(item));
     const borderColor = selected ? t.accent : hovered ? (t.input ?? t.border) : t.border;
 
     const textActionBtn = (id, label, onClick, { danger = false, primary = false } = {}) =>
@@ -1341,7 +1702,7 @@ export default class SessionHistory extends View {
         })
         .child(label);
 
-    const timeLabel = [age, exactTime].filter(Boolean).join(" · ");
+    const timeLabel = age && exactTime ? `${age} · ${exactTime}` : (age || exactTime);
 
     return v_flex()
       .id(`full-hist-${item.id}`)
@@ -1356,8 +1717,9 @@ export default class SessionHistory extends View {
       .bg(selected || hovered ? t.raised : t.background)
       .cursor_pointer()
       .on_hover((on, cx) => {
-        if (on) this.hoveredId = item.id;
-        else if (this.hoveredId === item.id) this.hoveredId = null;
+        const next = on ? item.id : this.hoveredId === item.id ? null : this.hoveredId;
+        if (next === this.hoveredId) return;
+        this.hoveredId = next;
         cx.notify();
       })
       .on_click((_e, cx) => {
@@ -1458,7 +1820,366 @@ export default class SessionHistory extends View {
       );
   }
 
-  renderDirColumn(grp, idx, colWidth, t, now, platform) {
+  renderDirFilterPopup(t, cx) {
+    this.syncFromShared();
+    const p = props();
+    const homeDir = home();
+    const baseList = this.visibleItems();
+    const allGroups = this.cachedAllDirGroups || groupHistoryByDirectory(baseList, homeDir);
+    const validKeySet = new Set(allGroups.map((g) => g.key));
+    const rawSelected = readDirFilter();
+    const effectiveSelected = new Set([...rawSelected].filter((k) => validKeySet.has(k)));
+
+    const q = this.dirQuery.trim().toLowerCase();
+    const visibleGroups = q
+      ? allGroups.filter(
+          (g) =>
+            g.name.toLowerCase().includes(q) ||
+            (g.subPath || "").toLowerCase().includes(q) ||
+            (g.displayDir || "").toLowerCase().includes(q),
+        )
+      : allGroups;
+
+    const dirCountsAll = this.buildDirCountMap(homeDir);
+    let selectedTargetCount = 0;
+    for (const k of effectiveSelected) {
+      selectedTargetCount += dirCountsAll.get(k) || 0;
+    }
+    const isAllSelected = effectiveSelected.size === 0;
+    const isBatchConfirm = this.confirmDeleteKey === "__popup_selected__";
+
+    const close = () => {
+      setShared(SHARED_OVERLAY_OPEN, false);
+      closeOverlay(p.overlay);
+    };
+
+    const toggleDir = (key) => {
+      const next = new Set(effectiveSelected);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      // Selecting every directory is equivalent to "全部" (empty filter)
+      if (next.size >= allGroups.length && allGroups.length > 0) {
+        writeDirFilter(new Set());
+      } else {
+        writeDirFilter(next);
+      }
+      this.confirmDeleteKey = null;
+      cx.notify();
+    };
+
+    const checkbox = (checked) =>
+      h_flex()
+        .size(15)
+        .flex_none()
+        .rounded(4)
+        .items_center()
+        .justify_center()
+        .border(1)
+        .when(checked, (el) => el.bg(t.accent).border_color(t.accent))
+        .when(!checked, (el) => el.bg(t.background).border_color(t.border))
+        .when(checked, (el) =>
+          el.child(svg("mods/workspace-chrome/check.svg").size(10).flex_none().text_color(t.accent_foreground ?? t.solid_foreground ?? t.background)),
+        );
+
+    return v_flex()
+      .id("hist-dir-popup")
+      .track_focus(this.handle)
+      .size_full()
+      .min_h(0)
+      .p(10)
+      .gap(8)
+      .bg(t.popover)
+      .text_size(12.5)
+      .text_color(t.foreground)
+      .on_key_down((e) => {
+        if (e.key === "escape") close();
+      })
+      .child(
+        h_flex()
+          .w_full()
+          .flex_none()
+          .items_center()
+          .justify_between()
+          .gap(8)
+          .child(
+            h_flex()
+              .items_center()
+              .gap(6)
+              .child(svg("mods/workspace-chrome/folder.svg").size(13).flex_none().text_color(t.accent ?? t.muted))
+              .child(div().font_semibold().text_size(13).child("目录过滤"))
+              .child(
+                div()
+                  .text_size(11)
+                  .text_color(t.dim)
+                  .child(isAllSelected ? `全部 ${allGroups.length} 个` : `已选 ${effectiveSelected.size} / ${allGroups.length}`),
+              ),
+          )
+          .child(
+            h_flex()
+              .items_center()
+              .gap(4)
+              .when(!isAllSelected, (el) =>
+                el.child(
+                  div()
+                    .id("hdp-reset-all")
+                    .px(6)
+                    .py(2)
+                    .rounded(5)
+                    .text_size(11)
+                    .text_color(t.accent ?? t.muted)
+                    .cursor_pointer()
+                    .hover((s) => s.bg(t.hover))
+                    .on_click(() => {
+                      writeDirFilter(new Set());
+                      this.confirmDeleteKey = null;
+                      cx.notify();
+                    })
+                    .child("全部"),
+                ),
+              )
+              .child(
+                div()
+                  .id("hdp-close")
+                  .size(22)
+                  .flex()
+                  .items_center()
+                  .justify_center()
+                  .rounded(5)
+                  .text_color(t.dim)
+                  .cursor_pointer()
+                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .on_click(close)
+                  .child(svg("mods/workspace-chrome/x.svg").size(12)),
+              ),
+          ),
+      )
+      .child(
+        h_flex()
+          .w_full()
+          .h(30)
+          .flex_none()
+          .px(8)
+          .gap(6)
+          .items_center()
+          .rounded(7)
+          .border(1)
+          .border_color(this.dirSearchFocused ? t.accent : t.border)
+          .bg(t.background)
+          .child(svg("mods/workspace-chrome/search.svg").size(12).flex_none().text_color(t.dim))
+          .child(Input.new(this.dirSearchInput).flex_1().h_full().text_size(12).text_color(t.foreground))
+          .when(Boolean(this.dirQuery), (el) =>
+            el.child(
+              div()
+                .id("hdp-search-clear")
+                .size(16)
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(4)
+                .text_color(t.dim)
+                .cursor_pointer()
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .on_click((_e, cx) => {
+                  this.dirQuery = "";
+                  this.dirSearchInput?.set_value("");
+                  cx.notify();
+                })
+                .child(svg("mods/workspace-chrome/x.svg").size(10)),
+            ),
+          ),
+      )
+      .child(
+        div()
+          .relative()
+          .flex_1()
+          .min_h(0)
+          .w_full()
+          .child(
+            v_flex()
+              .id("hdp-list")
+              .size_full()
+              .pr(10)
+              .gap(2)
+              .overflow_y_scroll()
+              .when(!q, (el) =>
+                el.child(
+                  h_flex()
+                    .id("hdp-row-all")
+                    .w_full()
+                    .h(32)
+                    .px(8)
+                    .gap(8)
+                    .flex_none()
+                    .items_center()
+                    .rounded(7)
+                    .cursor_pointer()
+                    .when(isAllSelected, (r) => r.bg(t.selected))
+                    .hover((s) => s.bg(isAllSelected ? t.selected : t.hover))
+                    .on_click(() => {
+                      writeDirFilter(new Set());
+                      this.confirmDeleteKey = null;
+                      cx.notify();
+                    })
+                    .child(checkbox(isAllSelected))
+                    .child(div().flex_1().min_w(0).truncate().font_medium().child("全部目录"))
+                    .child(
+                      div()
+                        .px(6)
+                        .py(1)
+                        .rounded(8)
+                        .bg(t.raised)
+                        .text_size(11)
+                        .text_color(t.muted)
+                        .child(String(baseList.length)),
+                    ),
+                ),
+              )
+              .when(!q && visibleGroups.length > 0, (el) => el.child(div().h(1).mx(4).my(2).bg(t.border).flex_none()))
+              .when(visibleGroups.length === 0, (el) =>
+                el.child(
+                  div()
+                    .px(8)
+                    .py(18)
+                    .text_size(12)
+                    .text_color(t.dim)
+                    .child("没有匹配的目录"),
+                ),
+              )
+              .children(
+                visibleGroups.map((grp, idx) => {
+                  const checked = effectiveSelected.has(grp.key);
+                  const delKey = `dir:${grp.key}`;
+                  const confirming = this.confirmDeleteKey === delKey;
+                  const dirAllCount = dirCountsAll.get(grp.key) || grp.items.length;
+                  return h_flex()
+                    .id(`hdp-dir-${idx}`)
+                    .w_full()
+                    .px(8)
+                    .py(5)
+                    .gap(8)
+                    .flex_none()
+                    .items_center()
+                    .rounded(7)
+                    .cursor_pointer()
+                    .when(checked, (r) => r.bg(t.selected))
+                    .hover((s) => s.bg(checked ? t.selected : t.hover))
+                    .on_click(() => toggleDir(grp.key))
+                    .child(checkbox(checked))
+                    .child(
+                      v_flex()
+                        .flex_1()
+                        .min_w(0)
+                        .gap(1)
+                        .child(div().w_full().truncate().text_size(12.5).text_color(t.foreground).child(grp.name))
+                        .child(
+                          div()
+                            .w_full()
+                            .truncate()
+                            .text_size(10.5)
+                            .text_color(t.dim)
+                            .child(grp.subPath || grp.displayDir || "—"),
+                        ),
+                    )
+                    .child(
+                      div()
+                        .px(5)
+                        .py(1)
+                        .flex_none()
+                        .rounded(8)
+                        .bg(t.raised)
+                        .text_size(11)
+                        .text_color(t.muted)
+                        .child(String(grp.items.length)),
+                    )
+                    .child(
+                      h_flex()
+                        .id(`hdp-del-${idx}`)
+                        .h(22)
+                        .px(confirming ? 6 : 5)
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .rounded(5)
+                        .text_size(11)
+                        .cursor_pointer()
+                        .when(confirming, (b) => b.bg(t.blocked).text_color(t.solid_foreground ?? t.background))
+                        .when(!confirming, (b) => b.text_color(t.dim).hover((s) => s.bg(t.raised).text_color(t.blocked)))
+                        .tooltip(confirming ? `再次点击确认删除该目录全部 ${dirAllCount} 条会话` : `批量删除该目录 (${dirAllCount} 条)`)
+                        .on_click((_e, cx) => {
+                          cx.stop_propagation();
+                          if (confirming) {
+                            this.dismissByDirKeys(new Set([grp.key]), homeDir, cx);
+                          } else {
+                            this.armConfirmDelete(delKey, cx);
+                          }
+                        })
+                        .child(confirming ? `确认(${dirAllCount})` : svg("mods/workspace-chrome/x.svg").size(11)),
+                    );
+                }),
+              ),
+          )
+          .child(Scrollbar.vertical("hdp-list").mode("always").absolute().inset_0()),
+      )
+      .child(
+        h_flex()
+          .w_full()
+          .flex_none()
+          .pt(6)
+          .border_t(1)
+          .border_color(t.border)
+          .items_center()
+          .justify_between()
+          .gap(8)
+          .when(effectiveSelected.size > 0 && selectedTargetCount > 0, (el) =>
+            el.child(
+              h_flex()
+                .id("hdp-batch-del")
+                .h(28)
+                .px(10)
+                .items_center()
+                .rounded(6)
+                .text_size(11.5)
+                .cursor_pointer()
+                .when(isBatchConfirm, (b) => b.bg(t.blocked).text_color(t.solid_foreground ?? t.background).font_medium())
+                .when(!isBatchConfirm, (b) =>
+                  b.border(1).border_color(t.border).text_color(t.blocked).hover((s) => s.bg(t.hover)),
+                )
+                .on_click((_e, cx) => {
+                  if (isBatchConfirm) {
+                    this.dismissByDirKeys(effectiveSelected, homeDir, cx);
+                  } else {
+                    this.armConfirmDelete("__popup_selected__", cx);
+                  }
+                })
+                .child(isBatchConfirm ? `确认删除 ${selectedTargetCount} 条？` : `批量删除已选 (${selectedTargetCount})`),
+            ),
+          )
+          .when(effectiveSelected.size === 0 || selectedTargetCount === 0, (el) =>
+            el.child(div().text_size(11).text_color(t.dim).child("多选目录可过滤或批量删除")),
+          )
+          .child(
+            h_flex()
+              .id("hdp-done")
+              .h(28)
+              .px(12)
+              .items_center()
+              .rounded(6)
+              .bg(t.selected)
+              .text_size(12)
+              .text_color(t.foreground)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover))
+              .on_click(close)
+              .child("完成"),
+          ),
+      );
+  }
+
+  renderDirColumn(grp, idx, colWidth, t, timeCtx, platform, homeDir, dirAllCount) {
+    const delKey = `col:${grp.key}`;
+    const confirming = this.confirmDeleteKey === delKey;
+    const totalCount = dirAllCount || grp.items.length;
     return v_flex()
       .id(`hist-dir-${idx}`)
       .when(colWidth > 0, (el) => el.w(colWidth).flex_none())
@@ -1484,7 +2205,7 @@ export default class SessionHistory extends View {
             h_flex()
               .w_full()
               .min_w(0)
-              .gap(7)
+              .gap(6)
               .items_center()
               .child(svg("mods/workspace-chrome/folder.svg").size(14).flex_none().text_color(t.accent ?? t.muted))
               .child(
@@ -1510,6 +2231,30 @@ export default class SessionHistory extends View {
                   .text_size(11.5)
                   .text_color(t.muted)
                   .child(String(grp.items.length)),
+              )
+              .child(
+                h_flex()
+                  .id(`hist-dir-del-${idx}`)
+                  .h(20)
+                  .px(confirming ? 6 : 4)
+                  .flex_none()
+                  .items_center()
+                  .justify_center()
+                  .rounded(5)
+                  .text_size(10.5)
+                  .cursor_pointer()
+                  .when(confirming, (b) => b.bg(t.blocked).text_color(t.solid_foreground ?? t.background).font_medium())
+                  .when(!confirming, (b) => b.text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.blocked)))
+                  .tooltip(confirming ? `再次点击确认批量删除该目录全部 ${totalCount} 条会话` : `批量删除该目录全部 ${totalCount} 条会话`)
+                  .on_click((_e, cx) => {
+                    cx.stop_propagation();
+                    if (confirming) {
+                      this.dismissByDirKeys(new Set([grp.key]), homeDir, cx);
+                    } else {
+                      this.armConfirmDelete(delKey, cx);
+                    }
+                  })
+                  .child(confirming ? `删 ${totalCount} 条?` : svg("mods/workspace-chrome/x.svg").size(11)),
               ),
           )
           .child(
@@ -1536,7 +2281,7 @@ export default class SessionHistory extends View {
           .pb(10)
           .gap(8)
           .overflow_y_scrollbar()
-          .children(grp.items.map((item) => this.renderFullCard(item, t, now, platform))),
+          .children(grp.items.map((item) => this.renderFullCard(item, t, timeCtx, platform))),
       );
   }
 
@@ -1568,23 +2313,45 @@ export default class SessionHistory extends View {
       }
     }
 
+    const timeCtx = makeTimeContext(Date.now());
+    const homeDir = home();
+    const platform = window()?.platform ?? "windows";
     const baseList = this.visibleItems();
+    const allDirGroups = this.cachedAllDirGroups || groupHistoryByDirectory(baseList, homeDir);
+    const validDirKeySet = new Set(allDirGroups.map((g) => g.key));
+    const rawDirFilter = readDirFilter();
+    const effectiveSelectedDirs = new Set([...rawDirFilter].filter((k) => validDirKeySet.has(k)));
+    const dirFilteredBase =
+      effectiveSelectedDirs.size > 0
+        ? baseList.filter((it) => effectiveSelectedDirs.has(it._dirKey || normalizeDirGroupKey(it.cwd, homeDir)))
+        : baseList;
+
     const agentCounts = new Map();
-    for (const item of baseList) {
-      const key = getAgentMeta(item.agent).key;
+    for (const item of dirFilteredBase) {
+      const key = (item._agentMeta || getAgentMeta(item.agent)).key;
       agentCounts.set(key, (agentCounts.get(key) || 0) + 1);
     }
     if (this.agentFilter !== "all" && !agentCounts.has(this.agentFilter)) {
       this.agentFilter = "all";
     }
 
-    const filtered = this.filteredFullItems();
-    const now = Date.now();
-    const homeDir = home();
-    const platform = window()?.platform ?? "windows";
-    const groups = groupHistoryByDirectory(filtered, homeDir);
+    const dirCountsAll = this.buildDirCountMap(homeDir);
+    let selectedDirTargetCount = 0;
+    for (const k of effectiveSelectedDirs) {
+      selectedDirTargetCount += dirCountsAll.get(k) || 0;
+    }
+    const dirFilterLabel =
+      effectiveSelectedDirs.size === 0
+        ? `目录: 全部 (${allDirGroups.length})`
+        : effectiveSelectedDirs.size === 1
+          ? `目录: ${allDirGroups.find((g) => effectiveSelectedDirs.has(g.key))?.name || "1 个"}`
+          : `目录: 已选 ${effectiveSelectedDirs.size} / ${allDirGroups.length}`;
+    const isToolbarBatchConfirm = this.confirmDeleteKey === "__toolbar_selected__";
+
+    const filtered = this.filteredFullItems(effectiveSelectedDirs, homeDir);
+    const groups = filtered.length === baseList.length ? allDirGroups : groupHistoryByDirectory(filtered, homeDir);
     const colWidth = this.computeFullColumnWidth();
-    const searchWidth = this.fullWidth === "narrow" ? 260 : this.fullWidth === "wide" ? 420 : 350;
+    const searchWidth = this.fullWidth === "narrow" ? 220 : this.fullWidth === "wide" ? 340 : 280;
 
     const widthSeg = h_flex()
       .p(2)
@@ -1644,6 +2411,89 @@ export default class SessionHistory extends View {
           .min_w(0)
           .gap(10)
           .items_center()
+          .child(
+            h_flex()
+              .id("history-dir-filter-btn")
+              .h(32)
+              .px(10)
+              .gap(6)
+              .flex_none()
+              .items_center()
+              .rounded(8)
+              .border(1)
+              .border_color(effectiveSelectedDirs.size > 0 ? t.accent : t.border)
+              .bg(effectiveSelectedDirs.size > 0 ? t.selected : t.background)
+              .text_size(12)
+              .text_color(effectiveSelectedDirs.size > 0 ? t.foreground : t.muted)
+              .cursor_pointer()
+              .hover((s) => s.bg(effectiveSelectedDirs.size > 0 ? t.selected : t.hover).text_color(t.foreground))
+              .tooltip("按目录多选过滤或批量删除")
+              .on_click(() => this.openDirFilterPopup())
+              .child(svg("mods/workspace-chrome/folder.svg").size(13).flex_none().text_color(effectiveSelectedDirs.size > 0 ? t.accent : t.dim))
+              .child(div().max_w(160).truncate().child(dirFilterLabel))
+              .when(effectiveSelectedDirs.size > 0, (el) =>
+                el.child(
+                  div()
+                    .id("history-dir-filter-clear")
+                    .size(16)
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(4)
+                    .text_color(t.dim)
+                    .cursor_pointer()
+                    .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                    .tooltip("重置为全部目录")
+                    .on_click((_e, cx) => {
+                      cx.stop_propagation();
+                      writeDirFilter(new Set());
+                      this.confirmDeleteKey = null;
+                      cx.notify();
+                    })
+                    .child(svg("mods/workspace-chrome/x.svg").size(10)),
+                ),
+              )
+              .child(svg("mods/workspace-chrome/chevron-down.svg").size(12).flex_none().text_color(t.dim)),
+          )
+          .when(effectiveSelectedDirs.size > 0 && selectedDirTargetCount > 0, (el) =>
+            el.child(
+              h_flex()
+                .id("history-dir-batch-del-btn")
+                .h(32)
+                .px(10)
+                .gap(5)
+                .flex_none()
+                .items_center()
+                .rounded(8)
+                .border(1)
+                .cursor_pointer()
+                .text_size(12)
+                .when(isToolbarBatchConfirm, (b) =>
+                  b.bg(t.blocked).border_color(t.blocked).text_color(t.solid_foreground ?? t.background).font_medium(),
+                )
+                .when(!isToolbarBatchConfirm, (b) =>
+                  b.bg(t.background).border_color(t.border).text_color(t.blocked).hover((s) => s.bg(t.hover)),
+                )
+                .tooltip(
+                  isToolbarBatchConfirm
+                    ? `再次点击确认批量删除已选 ${effectiveSelectedDirs.size} 个目录的全部 ${selectedDirTargetCount} 条会话`
+                    : `批量删除已选 ${effectiveSelectedDirs.size} 个目录的全部会话`,
+                )
+                .on_click((_e, cx) => {
+                  if (isToolbarBatchConfirm) {
+                    this.dismissByDirKeys(effectiveSelectedDirs, homeDir, cx);
+                  } else {
+                    this.armConfirmDelete("__toolbar_selected__", cx);
+                  }
+                })
+                .child(
+                  isToolbarBatchConfirm
+                    ? `确认删除 ${selectedDirTargetCount} 条？`
+                    : `批量删除目录 (${selectedDirTargetCount})`,
+                ),
+            ),
+          )
           .child(
             h_flex()
               .w(searchWidth)
@@ -1784,7 +2634,7 @@ export default class SessionHistory extends View {
                   cx.notify();
                 })
                 .child("全部类型")
-                .child(div().text_size(11).text_color(t.dim).child(String(baseList.length))),
+                .child(div().text_size(11).text_color(t.dim).child(String(dirFilteredBase.length))),
             )
             .children(
               agentKeys.map(([key, count]) => {
@@ -1832,26 +2682,40 @@ export default class SessionHistory extends View {
                 .text_size(13.5)
                 .font_medium()
                 .text_color(t.muted)
-                .child(this.query.trim() ? "没有匹配的历史会话" : "最近 30 天暂无 Agent 历史会话"),
+                .child(this.query.trim() || effectiveSelectedDirs.size > 0 ? "没有匹配的历史会话" : "最近 30 天暂无 Agent 历史会话"),
             )
             .child(
               div()
                 .text_size(12)
                 .text_color(t.dim)
-                .child(this.query.trim() ? "请尝试其他关键词或切换筛选条件" : "关闭终端或 Agent 标签页后会自动记录在这里"),
+                .child(
+                  this.query.trim() || effectiveSelectedDirs.size > 0
+                    ? "请尝试其他关键词或切换目录/Agent 筛选条件"
+                    : "关闭终端或 Agent 标签页后会自动记录在这里",
+                ),
             )
-        : h_flex()
-            .id("history-full-board-scroll")
+        : div()
+            .relative()
             .flex_1()
             .min_h(0)
             .w_full()
-            .px(14)
-            .pt(inline ? 2 : 12)
-            .pb(14)
-            .gap(12)
             .bg(t.canvas)
-            .overflow_x_scrollbar()
-            .children(groups.map((grp, idx) => this.renderDirColumn(grp, idx, colWidth, t, now, platform)));
+            .child(
+              h_flex()
+                .id("history-full-board-scroll")
+                .size_full()
+                .px(14)
+                .pt(inline ? 2 : 12)
+                .pb(18)
+                .gap(12)
+                .overflow_x_scroll()
+                .children(
+                  groups.map((grp, idx) =>
+                    this.renderDirColumn(grp, idx, colWidth, t, timeCtx, platform, homeDir, dirCountsAll.get(grp.key)),
+                  ),
+                ),
+            )
+            .child(Scrollbar.horizontal("history-full-board-scroll").mode("always").absolute().inset_0());
 
     return v_flex()
       .id("history-full-root")
@@ -1965,6 +2829,7 @@ export default class SessionHistory extends View {
     const t = theme();
     if (props()?.contextMenu) return this.renderContextMenu(t);
     if (props()?.preview) return this.renderPreviewDialog(t);
+    if (props()?.dirFilter) return this.renderDirFilterPopup(t, cx);
     if (this.isFull) return this.renderFullView(t, cx);
 
     this.syncFromShared();
@@ -2131,7 +2996,30 @@ export default class SessionHistory extends View {
               ),
             )
             .when(list.length > 0, (listEl) =>
-              listEl.children(list.map((item) => this.renderRow(item, t, now, homeDir))),
+              listEl
+                .children(list.slice(0, SIDEBAR_MAX_ITEMS).map((item) => this.renderRow(item, t, now, homeDir)))
+                .when(list.length > SIDEBAR_MAX_ITEMS, (el) =>
+                  el.child(
+                    h_flex()
+                      .id("history-show-all-footer")
+                      .h(30)
+                      .px(8)
+                      .mt(2)
+                      .flex_none()
+                      .items_center()
+                      .justify_center()
+                      .rounded(7)
+                      .text_size(11.5)
+                      .text_color(t.muted)
+                      .cursor_pointer()
+                      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                      .on_click((_e, cx) => {
+                        this.collapse(cx);
+                        this.showFull();
+                      })
+                      .child(`查看全部 ${list.length} 条历史会话 →`),
+                  ),
+                ),
             ),
         ),
       )

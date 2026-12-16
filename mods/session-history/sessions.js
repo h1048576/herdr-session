@@ -9,15 +9,28 @@ import {
 } from "./resume.js";
 
 export const SHARED_STORE = "sessionHistory.store.v1";
+export const SHARED_LOCAL_STORE = "sessionHistory.local.v1";
 export const STORAGE_HISTORY = "herdr.sessionHistory.items.v3";
 export const STORAGE_PARSED = "herdr.sessionHistory.parsed.v3";
 export const STORAGE_DISMISSED = "herdr.sessionHistory.dismissed.v1";
 export const STORAGE_LIVE = "herdr.sessionHistory.live.v2";
 export const STORAGE_UI = "herdr.sessionHistory.ui.v1";
 
-export const MAX_HISTORY_ITEMS = 200;
+export const MAX_HISTORY_ITEMS = 100;
+export const MAX_VISIBLE_HISTORY_ITEMS = 100;
+export const MAX_MERGED_HISTORY_ITEMS = 150;
 export const MAX_HISTORY_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_PARSED_CACHE = 240;
+const IGNORED_PROMPT_RE = /git-commit/i;
+
+export function isIgnoredHistoryItem(item) {
+  if (!item || typeof item !== "object") return false;
+  return (
+    IGNORED_PROMPT_RE.test(String(item.title || "")) ||
+    IGNORED_PROMPT_RE.test(String(item.parsedTitle || "")) ||
+    IGNORED_PROMPT_RE.test(String(item.rawTitle || ""))
+  );
+}
 
 export const AGENT_META = {
   antigravity: { name: "Antigravity", icon: "icons/antigravity.svg", tint: false },
@@ -32,7 +45,7 @@ export const AGENT_META = {
   grok: { name: "Grok", icon: "icons/grok.svg", tint: true },
   kimi: { name: "Kimi", icon: "icons/kimi.svg", tint: false },
   qoder: { name: "Qoder", icon: "icons/qoder.svg", tint: true },
-  droid: { name: "Droid", icon: "icons/shell.svg", tint: true },
+  droid: { name: "Droid", icon: "icons/agent.svg", tint: true },
   shell: { name: "Terminal", icon: "icons/shell.svg", tint: true },
 };
 
@@ -211,6 +224,84 @@ export async function loadLocalAgentTitles(readTextFile, homeDir, platform) {
   return titles;
 }
 
+/**
+ * Scan local disk stores for Antigravity, Claude Code, Codex, Droid, and Pi sessions
+ * via the bundled Node.js ESM helper script.
+ */
+export async function fetchLocalAgentSessions(exec, appHomeDir, homeDir, platform, options = {}) {
+  const empty = { sessions: [], ok: false, scannedAt: 0, stats: {}, errors: {} };
+  if (typeof exec !== "function" || !appHomeDir || !homeDir) return empty;
+
+  const days = Number.isFinite(Number(options.days)) && Number(options.days) > 0 ? Number(options.days) : 30;
+  const maxPerAgent =
+    Number.isFinite(Number(options.maxPerAgent)) && Number(options.maxPerAgent) > 0
+      ? Math.floor(Number(options.maxPerAgent))
+      : MAX_VISIBLE_HISTORY_ITEMS;
+  const maxTotal =
+    Number.isFinite(Number(options.maxTotal)) && Number(options.maxTotal) > 0
+      ? Math.floor(Number(options.maxTotal))
+      : MAX_MERGED_HISTORY_ITEMS;
+  const timeout =
+    Number.isFinite(Number(options.timeout)) && Number(options.timeout) > 0 ? Number(options.timeout) : 15000;
+
+  const scriptPath = joinPath(appHomeDir, "mods/session-history/scan-local-sessions.mjs", platform);
+  try {
+    const res = await exec(
+      "node",
+      [
+        "--no-warnings",
+        scriptPath,
+        "--home",
+        homeDir,
+        "--days",
+        String(days),
+        "--max-per-agent",
+        String(maxPerAgent),
+        "--max-total",
+        String(maxTotal),
+      ],
+      { timeout },
+    );
+    if (!res || res.code !== 0 || !res.stdout) return empty;
+
+    const data = JSON.parse(res.stdout);
+    if (!data || typeof data !== "object" || !Array.isArray(data.sessions)) return empty;
+
+    const sessions = [];
+    for (const raw of data.sessions) {
+      if (!raw || typeof raw !== "object") continue;
+      const agent = normalizeAgentKey(raw.agent);
+      const sessionId = typeof raw.sessionId === "string" ? raw.sessionId.trim() : "";
+      if (!agent || !sessionId) continue;
+      sessions.push({
+        agent,
+        sessionId,
+        title: typeof raw.title === "string" ? raw.title : "",
+        cwd: typeof raw.cwd === "string" ? raw.cwd : "",
+        createdAt: Number(raw.createdAt) || 0,
+        finishedAt: Number(raw.finishedAt) || Number(raw.createdAt) || 0,
+      });
+    }
+
+    return {
+      sessions,
+      ok: Boolean(data.ok !== false),
+      scannedAt: Number(data.scannedAt) || Date.now(),
+      stats: data.stats && typeof data.stats === "object" ? data.stats : {},
+      errors: data.errors && typeof data.errors === "object" ? data.errors : {},
+    };
+  } catch {
+    return empty;
+  }
+}
+
+export function filterHerdrPersistedItems(items) {
+  if (!Array.isArray(items)) return [];
+  return items
+    .filter((item) => item && (item.source !== "local-store" || Boolean(item.address)))
+    .slice(0, MAX_HISTORY_ITEMS);
+}
+
 function extractCoreResume(t) {
   const words = t?.resume?.words;
   const entries = [];
@@ -367,8 +458,8 @@ function cleanWhereLabel(where) {
 }
 
 function pickSessionTitle(item, titleMap) {
-  // Prefer Codex's concise generated session title when available.
-  if (item.agent === "codex" && item.parsedTitle) {
+  // Prefer Codex's concise generated session title and local-store titles when available.
+  if (item.parsedTitle && (item.agent === "codex" || item.source === "local-store")) {
     return item.parsedTitle;
   }
   if (item.sessionId && titleMap?.has(item.sessionId)) {
@@ -470,7 +561,7 @@ export async function enrichFinishedTerminals(finishedList, parsedCache, hc, max
 }
 
 /**
- * Merge live-closed records, core finished terminals, and persisted history.
+ * Merge live-closed records, core finished terminals, persisted history, and local agent stores.
  */
 export function buildMergedHistory({
   coreTerminals,
@@ -480,12 +571,14 @@ export function buildMergedHistory({
   titleMap,
   dismissedSet,
   liveAddressSet,
+  localAgentSessions = [],
+  maxItems = MAX_MERGED_HISTORY_ITEMS,
   allowLiveFallback = (coreTerminals?.length ?? 0) > 0 || (liveAddressSet?.size ?? 0) > 0,
 }) {
   const candidates = [];
 
   // 1. Stored history items (kept even after hc rm)
-  for (const item of storedHistory) {
+  for (const item of storedHistory || []) {
     if (!item?.id) continue;
     if (item.address && liveAddressSet.has(item.address)) continue;
     if (dismissedSet.has(item.id) || (item.address && dismissedSet.has(item.address))) continue;
@@ -494,7 +587,7 @@ export function buildMergedHistory({
 
   // 2. Core finished terminals
   const coreFinishedSet = new Set();
-  for (const term of coreTerminals) {
+  for (const term of coreTerminals || []) {
     if (term.state !== "finished") continue;
     coreFinishedSet.add(term.address);
     if (liveAddressSet.has(term.address)) continue;
@@ -541,6 +634,7 @@ export function buildMergedHistory({
       turn: term.turn || 0,
       reported: Boolean(term.reported || tracked?.wasAgent || term.resumeAgent),
       hasCoreSnapshot: true,
+      source: "herdr",
     };
     record.title = pickSessionTitle(record, titleMap);
     record.displayCommand = formatDisplayResumeCommand(record);
@@ -579,11 +673,49 @@ export function buildMergedHistory({
         turn: 0,
         reported: Boolean(tracked.wasAgent || agent),
         hasCoreSnapshot: false,
+        source: "herdr",
       };
       record.title = pickSessionTitle(record, titleMap);
       record.displayCommand = formatDisplayResumeCommand(record);
       candidates.push(record);
     }
+  }
+
+  // 2c. Local on-disk agent sessions (Antigravity, Claude Code, Codex, Droid, Pi)
+  for (const local of localAgentSessions || []) {
+    if (!local || typeof local !== "object") continue;
+    const agent = normalizeAgentKey(local.agent);
+    const sessionId = typeof local.sessionId === "string" ? local.sessionId.trim() : "";
+    if (!agent || !sessionId) continue;
+
+    const id = `${agent}:${sessionId}`;
+    if (dismissedSet.has(id)) continue;
+
+    const createdAt = Number(local.createdAt) || 0;
+    const finishedAt = Number(local.finishedAt) || createdAt || 0;
+    const record = {
+      id,
+      address: null,
+      agent,
+      sessionId,
+      resumeCmd: null,
+      cwd: typeof local.cwd === "string" ? local.cwd : "",
+      where: "",
+      spaceName: "",
+      tabName: "",
+      paneName: "",
+      rawTitle: "",
+      parsedTitle: typeof local.title === "string" ? local.title : "",
+      finishedAt,
+      createdAt,
+      turn: 0,
+      reported: true,
+      hasCoreSnapshot: false,
+      source: "local-store",
+    };
+    record.title = pickSessionTitle(record, titleMap);
+    record.displayCommand = formatDisplayResumeCommand(record);
+    candidates.push(record);
   }
 
   // 3. Deduplicate: prefer sessionId key, keeping the richest / most recent record
@@ -606,6 +738,7 @@ export function buildMergedHistory({
     const combined = {
       ...older,
       ...newer,
+      address: newer.address || older.address || null,
       agent: newer.agent !== "shell" ? newer.agent : older.agent,
       sessionId: newer.sessionId || older.sessionId,
       resumeCmd: newer.resumeCmd || older.resumeCmd,
@@ -616,8 +749,18 @@ export function buildMergedHistory({
       parsedTitle: newer.parsedTitle || older.parsedTitle,
       paneName: newer.paneName || older.paneName,
       tabName: newer.tabName || older.tabName,
-      createdAt: newer.createdAt || older.createdAt,
+      createdAt:
+        newer.createdAt && older.createdAt
+          ? Math.min(newer.createdAt, older.createdAt)
+          : newer.createdAt || older.createdAt || 0,
+      finishedAt: Math.max(newer.finishedAt || 0, older.finishedAt || 0),
+      turn: Math.max(Number(newer.turn || 0), Number(older.turn || 0)),
+      reported: Boolean(newer.reported || older.reported),
       hasCoreSnapshot: Boolean(newer.hasCoreSnapshot || older.hasCoreSnapshot),
+      source:
+        older.source === "herdr" || newer.source === "herdr" || older.address || newer.address
+          ? "herdr"
+          : "local-store",
     };
     combined.title = pickSessionTitle(combined, titleMap);
     combined.displayCommand = formatDisplayResumeCommand(combined);
@@ -654,7 +797,7 @@ export function buildMergedHistory({
   const cutoff = Date.now() - MAX_HISTORY_AGE_MS;
 
   return [...merged.values()]
-    .filter((item) => !item.finishedAt || item.finishedAt >= cutoff)
+    .filter((item) => (!item.finishedAt || item.finishedAt >= cutoff) && !isIgnoredHistoryItem(item))
     .sort((a, b) => (b.finishedAt || 0) - (a.finishedAt || 0))
-    .slice(0, MAX_HISTORY_ITEMS);
+    .slice(0, maxItems);
 }
