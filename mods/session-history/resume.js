@@ -58,10 +58,16 @@ function cleanLine(line) {
     .trim();
 }
 
-function extractPromptTitle(lines) {
-  // Look from bottom up for the most recent meaningful prompt line.
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = cleanLine(lines[i]);
+function extractPromptTitle(text) {
+  // Read backwards without allocating every line of a large terminal snapshot.
+  if (!/[>❯]/.test(text)) return null;
+  let end = text.length;
+  while (end > 0) {
+    const start = text.lastIndexOf("\n", end - 1) + 1;
+    const raw = text.slice(start, end);
+    end = start - 1;
+    if (!/[>❯]/.test(raw)) continue;
+    const line = cleanLine(raw);
     if (!line) continue;
     // Antigravity / Claude / Codex user prompt markers: "> ..." or "❯ ..."
     const m = line.match(/^(?:>|❯)\s+(.{2,120})$/);
@@ -234,6 +240,12 @@ export function extractResumeFromArgv(argv) {
   return null;
 }
 
+function lastMatch(text, pattern) {
+  let last = null;
+  for (const match of text.matchAll(pattern)) last = match;
+  return last;
+}
+
 /**
  * Inspect terminal snapshot text (`hc read <addr>`) to discover agent kind,
  * resumable session id, exact resume command, and a human-friendly title.
@@ -269,13 +281,12 @@ export function parseScreenForResume(screenText, terminalMeta = null) {
   }
 
   const normalized = screenText.replace(/\r\n/g, "\n");
-  const lines = normalized.split("\n");
 
   // 1. Antigravity: `agy --conversation=<uuid>`
-  const agyMatches = [...normalized.matchAll(/(?:^|[\s$`])(?:xai\s+)?agy\b[^\n]*?--conversation(?:=|\s+)([a-zA-Z0-9._-]{8,128})/g)];
-  if (agyMatches.length > 0) {
-    const last = agyMatches[agyMatches.length - 1];
-    const sid = last[1];
+  const agyMatch = normalized.includes("--conversation") &&
+    lastMatch(normalized, /(?:^|[\s$`])(?:xai\s+)?agy\b[^\n]*?--conversation(?:=|\s+)([a-zA-Z0-9._-]{8,128})/g);
+  if (agyMatch) {
+    const sid = agyMatch[1];
     if (SAFE_ID_RE.test(sid)) {
       result.agent = "antigravity";
       result.sessionId = sid;
@@ -285,10 +296,10 @@ export function parseScreenForResume(screenText, terminalMeta = null) {
   }
 
   // 2. Claude Code: `claude ... --resume <uuid>`
-  const claudeMatches = [...normalized.matchAll(/(?:^|[\s$`])claude\b([^\n]*?)--resume(?:=|\s+)([a-zA-Z0-9._-]{8,128})/g)];
-  if (claudeMatches.length > 0) {
-    const last = claudeMatches[claudeMatches.length - 1];
-    const sid = last[2];
+  const claudeMatch = normalized.includes("--resume") &&
+    lastMatch(normalized, /(?:^|[\s$`])claude\b([^\n]*?)--resume(?:=|\s+)([a-zA-Z0-9._-]{8,128})/g);
+  if (claudeMatch) {
+    const sid = claudeMatch[2];
     if (SAFE_ID_RE.test(sid)) {
       result.agent = "claude";
       result.sessionId = sid;
@@ -298,10 +309,10 @@ export function parseScreenForResume(screenText, terminalMeta = null) {
   }
 
   // 3. Codex: `codex resume <uuid>` and optional title line
-  const codexMatches = [...normalized.matchAll(/(?:^|[\s$`])codex\s+resume\s+([a-zA-Z0-9._-]{8,128})/g)];
-  if (codexMatches.length > 0) {
-    const last = codexMatches[codexMatches.length - 1];
-    const sid = last[1];
+  const codexMatch = normalized.includes("codex") &&
+    lastMatch(normalized, /(?:^|[\s$`])codex\s+resume\s+([a-zA-Z0-9._-]{8,128})/g);
+  if (codexMatch) {
+    const sid = codexMatch[1];
     if (SAFE_ID_RE.test(sid)) {
       result.agent = "codex";
       result.sessionId = sid;
@@ -316,7 +327,7 @@ export function parseScreenForResume(screenText, terminalMeta = null) {
   }
 
   // 4. OpenCode: `opencode -s <id>` or `opencode --session <id>`
-  if (!result.sessionId) {
+  if (!result.sessionId && normalized.includes("opencode")) {
     const ocMatch = normalized.match(/(?:^|[\s$`])opencode\b[^\n]*?(?:-s|--session)(?:=|\s+)([a-zA-Z0-9._-]{6,128})/);
     if (ocMatch && SAFE_ID_RE.test(ocMatch[1])) {
       result.agent = "opencode";
@@ -328,14 +339,10 @@ export function parseScreenForResume(screenText, terminalMeta = null) {
 
   // 4b. Droid: `droid --resume <id>`
   if (!result.sessionId) {
-    const droidMatches = [
-      ...normalized.matchAll(
-        /(?:^|[\s$`])droid(?:\.exe)?\b[^\n]*?--resume(?:=|\s+)(['"]?)([a-zA-Z0-9][a-zA-Z0-9._:-]{3,127})\1/gi,
-      ),
-    ];
-    if (droidMatches.length > 0) {
-      const last = droidMatches[droidMatches.length - 1];
-      const sid = last[2];
+    const droidMatch = /--resume/i.test(normalized) &&
+      lastMatch(normalized, /(?:^|[\s$`])droid(?:\.exe)?\b[^\n]*?--resume(?:=|\s+)(['"]?)([a-zA-Z0-9][a-zA-Z0-9._:-]{3,127})\1/gi);
+    if (droidMatch) {
+      const sid = droidMatch[2];
       if (SAFE_ID_RE.test(sid)) {
         result.agent = "droid";
         result.sessionId = sid;
@@ -347,14 +354,10 @@ export function parseScreenForResume(screenText, terminalMeta = null) {
 
   // 4c. Pi: `pi --session <id>` or `pi -s <id>`
   if (!result.sessionId) {
-    const piMatches = [
-      ...normalized.matchAll(
-        /(?:^|[\s$`])(?:pi|pix)(?:\.exe)?\b[^\n]*?(?:--session|-s)(?:=|\s+)(['"]?)([a-zA-Z0-9][a-zA-Z0-9._:-]{3,127})\1/gi,
-      ),
-    ];
-    if (piMatches.length > 0) {
-      const last = piMatches[piMatches.length - 1];
-      const sid = last[2];
+    const piMatch = /-s/i.test(normalized) &&
+      lastMatch(normalized, /(?:^|[\s$`])(?:pi|pix)(?:\.exe)?\b[^\n]*?(?:--session|-s)(?:=|\s+)(['"]?)([a-zA-Z0-9][a-zA-Z0-9._:-]{3,127})\1/gi);
+    if (piMatch) {
+      const sid = piMatch[2];
       if (SAFE_ID_RE.test(sid)) {
         result.agent = "pi";
         result.sessionId = sid;
@@ -389,7 +392,7 @@ export function parseScreenForResume(screenText, terminalMeta = null) {
 
   // 6. Fallback prompt-based title when not already extracted
   if (!result.title) {
-    result.title = extractPromptTitle(lines);
+    result.title = extractPromptTitle(normalized);
   }
 
   return result;

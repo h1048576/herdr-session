@@ -49,10 +49,12 @@ export const AGENT_META = {
   shell: { name: "Terminal", icon: "icons/shell.svg", tint: true },
 };
 
+const AGENT_BY_KEY = new Map(
+  Object.entries(AGENT_META).map(([key, meta]) => [key, Object.freeze({ key, ...meta })]),
+);
+
 export function getAgentMeta(agentKey) {
-  const key = normalizeAgentKey(agentKey);
-  if (key && AGENT_META[key]) return { key, ...AGENT_META[key] };
-  return { key: "shell", ...AGENT_META.shell };
+  return AGENT_BY_KEY.get(normalizeAgentKey(agentKey)) || AGENT_BY_KEY.get("shell");
 }
 
 export function loadJson(key, fallback) {
@@ -168,9 +170,19 @@ function joinPath(homeDir, rel, platform) {
  * Load optional sessionId -> user prompt title lookup from local Claude/Codex history files.
  * Safe against missing or >1MiB files.
  */
-export async function loadLocalAgentTitles(readTextFile, homeDir, platform) {
+export async function loadLocalAgentTitles(readTextFile, homeDir, platform, cache = {}) {
   const titles = new Map();
   if (!homeDir) return titles;
+
+  const read = async (path) => {
+    try {
+      return await readTextFile(joinPath(homeDir, path, platform));
+    } catch {
+      return null;
+    }
+  };
+  const [claudeRaw, codexRaw] = await Promise.all([read(".claude/history.jsonl"), read(".codex/history.jsonl")]);
+  if (cache.titles && cache.claudeRaw === claudeRaw && cache.codexRaw === codexRaw) return cache.titles;
 
   const cleanPrompt = (rawText, pastedContents) => {
     let text = String(rawText ?? "").replace(/\s+/g, " ").trim();
@@ -201,26 +213,17 @@ export async function loadLocalAgentTitles(readTextFile, homeDir, platform) {
         if (kind === "claude" && obj.sessionId && obj.display) {
           const text = cleanPrompt(obj.display, obj.pastedContents);
           if (text) titles.set(obj.sessionId, text);
-        } else if (kind === "codex" && obj.session_id && obj.text) {
+        } else if (kind === "codex" && obj.session_id && obj.text && !titles.has(obj.session_id)) {
           const text = cleanPrompt(obj.text, null);
-          if (text && !titles.has(obj.session_id)) {
-            titles.set(obj.session_id, text);
-          }
+          if (text) titles.set(obj.session_id, text);
         }
       } catch {}
     }
   };
 
-  try {
-    const claudeRaw = await readTextFile(joinPath(homeDir, ".claude/history.jsonl", platform));
-    parseJsonl(claudeRaw, "claude");
-  } catch {}
-
-  try {
-    const codexRaw = await readTextFile(joinPath(homeDir, ".codex/history.jsonl", platform));
-    parseJsonl(codexRaw, "codex");
-  } catch {}
-
+  parseJsonl(claudeRaw, "claude");
+  parseJsonl(codexRaw, "codex");
+  Object.assign(cache, { claudeRaw, codexRaw, titles });
   return titles;
 }
 
@@ -244,6 +247,18 @@ export async function fetchLocalAgentSessions(exec, appHomeDir, homeDir, platfor
   const timeout =
     Number.isFinite(Number(options.timeout)) && Number(options.timeout) > 0 ? Number(options.timeout) : 15000;
 
+  // Keep complete per-agent results in memory only while the folder watch is valid.
+  // The global cap must be applied *after* mixing cached and fresh sessions.
+  const watches = options.watches;
+  const cached = new Map();
+  const now = Date.now();
+  for (const [agent, watch] of watches || []) {
+    const age = now - watch.scannedAt;
+    if (!options.force && watch.sessions && age >= 0 && age < 10 * 60 * 1000 &&
+        watch.days === days && watch.limit === maxPerAgent) {
+      cached.set(agent, watch);
+    }
+  }
   const scriptPath = joinPath(appHomeDir, "mods/session-history/scan-local-sessions.mjs", platform);
   try {
     const res = await exec(
@@ -258,7 +273,8 @@ export async function fetchLocalAgentSessions(exec, appHomeDir, homeDir, platfor
         "--max-per-agent",
         String(maxPerAgent),
         "--max-total",
-        String(maxTotal),
+        String(watches?.size ? Math.max(maxTotal, 5 * maxPerAgent) : maxTotal),
+        ...[...cached.keys()].map((agent) => "--skip-" + agent),
       ],
       { timeout },
     );
@@ -283,11 +299,39 @@ export async function fetchLocalAgentSessions(exec, appHomeDir, homeDir, platfor
       });
     }
 
+    const scannedAt = Number(data.scannedAt) || Date.now();
+    const stats = data.stats && typeof data.stats === "object" ? data.stats : {};
+    for (const [agent, watch] of cached) {
+      if (watches.get(agent) !== watch) {
+        // A file changed while the helper was running. Retry once without reuse.
+        return fetchLocalAgentSessions(exec, appHomeDir, homeDir, platform, { ...options, force: true });
+      }
+      const recent = watch.sessions.filter((s) => s.finishedAt >= scannedAt - days * 86400000);
+      sessions.push(...recent);
+      stats[agent] = recent.length;
+    }
+    for (const [agent, watch] of watches || []) {
+      if (cached.has(agent)) continue;
+      watch.sessions = null;
+      if (data.errors?.[agent] || data.ok === false) continue;
+      const rows = sessions.filter((s) => s.agent === agent);
+      if (rows.length === stats[agent]) {
+        watch.sessions = rows;
+        watch.scannedAt = scannedAt;
+        watch.days = days;
+        watch.limit = maxPerAgent;
+      }
+    }
+    if (cached.size) {
+      // Match the scanner's stable tie order, with Droid and Pi last.
+      const order = { droid: 1, pi: 2 };
+      sessions.sort((a, b) => b.finishedAt - a.finishedAt || (order[a.agent] || 0) - (order[b.agent] || 0));
+    }
     return {
-      sessions,
+      sessions: sessions.slice(0, maxTotal),
       ok: Boolean(data.ok !== false),
-      scannedAt: Number(data.scannedAt) || Date.now(),
-      stats: data.stats && typeof data.stats === "object" ? data.stats : {},
+      scannedAt,
+      stats,
       errors: data.errors && typeof data.errors === "object" ? data.errors : {},
     };
   } catch {
@@ -299,7 +343,13 @@ export function filterHerdrPersistedItems(items) {
   if (!Array.isArray(items)) return [];
   return items
     .filter((item) => item && (item.source !== "local-store" || Boolean(item.address)))
-    .slice(0, MAX_HISTORY_ITEMS);
+    .slice(0, MAX_HISTORY_ITEMS)
+    .map((item) => {
+      // Earlier versions stored view-only data alongside the session.
+      if (!item._agentMeta) return item;
+      const { _agentMeta, _displayDir, _dirKey, _displayCmd, _searchHay, ...record } = item;
+      return record;
+    });
 }
 
 function extractCoreResume(t) {
@@ -339,9 +389,23 @@ function extractCoreResume(t) {
 /**
  * Read finished & live terminal records from herdr-core (terminals.json + hc ls --all).
  */
-export async function fetchCoreTerminals(readTextFile, hc, homeDir, platform) {
+export async function fetchCoreTerminals(readTextFile, hc, homeDir, platform, cache = null, poll = false) {
   const byAddr = new Map();
   let ok = false;
+  const listTerminals = async () => {
+    try {
+      return await hc(["ls", "--all", "--json"]);
+    } catch {
+      return null;
+    }
+  };
+  // Only quiet timer ticks may reuse a successful two-source snapshot.
+  // Do not extend its lifetime on a hit: hc-only changes still get a full poll.
+  const now = Date.now();
+  const reuse = poll && cache?.result && now >= cache.time && now - cache.time < 60000;
+  const listing = reuse ? null : listTerminals();
+  let snapshot = null;
+  let listed = false;
 
   // 1. Try terminals.json directly (rich metadata: finished_ms, created_ms, last_cwd, labels, printed)
   const path = coreTerminalsPath(homeDir, platform);
@@ -349,9 +413,11 @@ export async function fetchCoreTerminals(readTextFile, hc, homeDir, platform) {
     try {
       const raw = await readTextFile(path);
       if (raw) {
+        if (reuse && raw === cache.raw) return cache.result;
         const doc = JSON.parse(raw);
         if (doc && typeof doc === "object") {
           ok = true;
+          snapshot = raw;
           const entries = Object.values(doc?.terminals ?? {});
           for (const t of entries) {
             if (!t?.address) continue;
@@ -385,12 +451,13 @@ export async function fetchCoreTerminals(readTextFile, hc, homeDir, platform) {
 
   // 2. Also query `hc ls --all --json` as canonical fallback / supplement
   try {
-    const r = await hc(["ls", "--all", "--json"]);
-    if (r.code === 0 && r.stdout) {
+    const r = await (listing || listTerminals());
+    if (r?.code === 0 && r.stdout) {
       const data = JSON.parse(r.stdout);
       if (data && typeof data === "object") {
         ok = true;
-        const list = Array.isArray(data?.terminals) ? data.terminals : [];
+        listed = Array.isArray(data.terminals);
+        const list = listed ? data.terminals : [];
         for (const t of list) {
           if (!t?.address) continue;
           const existing = byAddr.get(t.address);
@@ -430,7 +497,13 @@ export async function fetchCoreTerminals(readTextFile, hc, homeDir, platform) {
     }
   } catch {}
 
-  return { terminals: [...byAddr.values()], ok };
+  const result = { terminals: [...byAddr.values()], ok };
+  if (cache) {
+    cache.time = now;
+    cache.raw = listed ? snapshot : null;
+    cache.result = cache.raw ? result : null;
+  }
+  return result;
 }
 
 export function isTransientNoise(term, parsed) {
@@ -484,68 +557,46 @@ function pickSessionTitle(item, titleMap) {
 /**
  * Parse newly finished terminals via `hc read <address>` (cached per address).
  */
-export async function enrichFinishedTerminals(finishedList, parsedCache, hc, maxReads = 12) {
-  let reads = 0;
+export async function enrichFinishedTerminals(finishedList, parsedCache, hc, maxReads = 12, rescanned = null) {
   let dirty = false;
+  const pending = [];
+  for (const term of finishedList) {
+    const force = rescanned && (term.reported || term.turn > 0);
+    if (!force && parsedCache[term.address]) continue;
+    const alma = extractAlmaSession(term.labels);
+    const score = (term.reported ? 2 : 0) + (term.turn > 0 ? 2 : 0) +
+      (alma ? 3 : 0) + (term.resumeSessionId ? 3 : 0);
+    // Cheap to recognize on every pass. Negative entries would evict real snapshots.
+    if (!score && term.turn === 0 && term.printed <= 2) continue;
+    pending.push({ term, alma, score });
+  }
 
-  // Prioritize reported / agent-bearing / most recent finished terminals.
-  const sorted = [...finishedList].sort((a, b) => {
-    const scoreA =
-      (a.reported ? 2 : 0) +
-      (a.turn > 0 ? 2 : 0) +
-      (extractAlmaSession(a.labels) ? 3 : 0) +
-      (a.resumeSessionId ? 3 : 0);
-    const scoreB =
-      (b.reported ? 2 : 0) +
-      (b.turn > 0 ? 2 : 0) +
-      (extractAlmaSession(b.labels) ? 3 : 0) +
-      (b.resumeSessionId ? 3 : 0);
-    return scoreB - scoreA || (b.finishedAt || 0) - (a.finishedAt || 0);
-  });
-
-  for (const term of sorted) {
-    if (parsedCache[term.address]) continue;
-    // Skip obvious 1-line transient noise without wasting `hc read` calls
-    if (
-      !term.reported &&
-      term.turn === 0 &&
-      !extractAlmaSession(term.labels) &&
-      !term.resumeSessionId &&
-      term.printed <= 2
-    ) {
-      parsedCache[term.address] = {
-        agent: null,
-        sessionId: null,
-        resumeCmd: null,
-        title: null,
-        checkedAt: Date.now(),
-      };
-      dirty = true;
-      continue;
-    }
-    if (reads >= maxReads) break;
-    reads++;
-    try {
-      const r = await hc(["read", term.address]);
-      const text = r.code === 0 ? r.stdout : "";
-      const parsed = parseScreenForResume(text, term);
-      parsedCache[term.address] = {
-        ...parsed,
-        checkedAt: Date.now(),
-      };
-      dirty = true;
-    } catch {
-      const alma = extractAlmaSession(term.labels);
-      parsedCache[term.address] = {
-        agent: alma?.agent || term.resumeAgent || null,
-        sessionId: alma?.sessionId || term.resumeSessionId || null,
-        resumeCmd: null,
-        title: null,
-        checkedAt: Date.now(),
-      };
+  pending.sort((a, b) => b.score - a.score || (b.term.finishedAt || 0) - (a.term.finishedAt || 0));
+  const limit = Math.min(maxReads, pending.length);
+  let cursor = 0;
+  async function readNext() {
+    while (cursor < limit) {
+      const { term, alma } = pending[cursor++];
+      // Retain known results beyond the manual refresh budget.
+      if (term.reported || term.turn > 0) rescanned?.add(term.address);
+      try {
+        const r = await hc(["read", term.address]);
+        const parsed = parseScreenForResume(r.code === 0 ? r.stdout : "", term);
+        parsedCache[term.address] = { ...parsed, checkedAt: Date.now() };
+      } catch {
+        parsedCache[term.address] = {
+          agent: alma?.agent || term.resumeAgent || null,
+          sessionId: alma?.sessionId || term.resumeSessionId || null,
+          resumeCmd: null,
+          title: null,
+          checkedAt: Date.now(),
+        };
+      }
       dirty = true;
     }
   }
+  // Limit simultaneous subprocesses and large screen snapshots.
+  if (limit > 0) await Promise.all(Array.from({ length: Math.min(3, limit) }, readNext));
 
   // Trim cache if it grows too large
   const keys = Object.keys(parsedCache);
@@ -636,8 +687,6 @@ export function buildMergedHistory({
       hasCoreSnapshot: true,
       source: "herdr",
     };
-    record.title = pickSessionTitle(record, titleMap);
-    record.displayCommand = formatDisplayResumeCommand(record);
     candidates.push(record);
   }
 
@@ -675,8 +724,6 @@ export function buildMergedHistory({
         hasCoreSnapshot: false,
         source: "herdr",
       };
-      record.title = pickSessionTitle(record, titleMap);
-      record.displayCommand = formatDisplayResumeCommand(record);
       candidates.push(record);
     }
   }
@@ -713,8 +760,6 @@ export function buildMergedHistory({
       hasCoreSnapshot: false,
       source: "local-store",
     };
-    record.title = pickSessionTitle(record, titleMap);
-    record.displayCommand = formatDisplayResumeCommand(record);
     candidates.push(record);
   }
 
@@ -727,8 +772,6 @@ export function buildMergedHistory({
 
     const prev = merged.get(key);
     if (!prev) {
-      item.title = pickSessionTitle(item, titleMap);
-      item.displayCommand = formatDisplayResumeCommand(item);
       merged.set(key, item);
       continue;
     }
@@ -762,8 +805,6 @@ export function buildMergedHistory({
           ? "herdr"
           : "local-store",
     };
-    combined.title = pickSessionTitle(combined, titleMap);
-    combined.displayCommand = formatDisplayResumeCommand(combined);
     merged.set(key, combined);
   }
 
@@ -776,7 +817,7 @@ export function buildMergedHistory({
       sessionByAddr.set(item.address, item);
     }
   }
-  for (const [key, placeholder] of [...merged.entries()]) {
+  for (const [key, placeholder] of merged) {
     if (placeholder.sessionId || !placeholder.address || key !== `term:${placeholder.address}`) continue;
     const target = sessionByAddr.get(placeholder.address);
     if (!target) continue;
@@ -789,15 +830,19 @@ export function buildMergedHistory({
     target.parsedTitle = target.parsedTitle || placeholder.parsedTitle || "";
     target.createdAt = target.createdAt || placeholder.createdAt || 0;
     target.hasCoreSnapshot = Boolean(target.hasCoreSnapshot || placeholder.hasCoreSnapshot);
-    target.title = pickSessionTitle(target, titleMap);
-    target.displayCommand = formatDisplayResumeCommand(target);
     merged.delete(key);
   }
 
   const cutoff = Date.now() - MAX_HISTORY_AGE_MS;
 
-  return [...merged.values()]
-    .filter((item) => (!item.finishedAt || item.finishedAt >= cutoff) && !isIgnoredHistoryItem(item))
-    .sort((a, b) => (b.finishedAt || 0) - (a.finishedAt || 0))
-    .slice(0, maxItems);
+  const recent = [];
+  for (const item of merged.values()) {
+    if (item.finishedAt && item.finishedAt < cutoff) continue;
+    item.title = pickSessionTitle(item, titleMap);
+    if (!isIgnoredHistoryItem(item)) recent.push(item);
+  }
+  recent.sort((a, b) => (b.finishedAt || 0) - (a.finishedAt || 0));
+  const result = recent.slice(0, maxItems);
+  for (const item of result) item.displayCommand = formatDisplayResumeCommand(item);
+  return result;
 }

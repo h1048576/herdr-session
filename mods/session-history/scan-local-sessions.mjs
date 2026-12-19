@@ -4,6 +4,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 
@@ -25,10 +26,13 @@ function parseArgs(argv) {
   let days = 30;
   let maxPerAgent = 100;
   let maxTotal = 150;
+  const skip = new Set();
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === "--home" && i + 1 < argv.length) {
+    if (arg === "--skip-droid" || arg === "--skip-pi") {
+      skip.add(arg.slice(7));
+    } else if (arg === "--home" && i + 1 < argv.length) {
       homeDir = argv[++i];
     } else if (arg.startsWith("--home=")) {
       homeDir = arg.slice("--home=".length);
@@ -53,7 +57,7 @@ function parseArgs(argv) {
     }
   }
 
-  return { homeDir, days, maxPerAgent, maxTotal };
+  return { homeDir, days, maxPerAgent, maxTotal, skip };
 }
 
 function cleanTitle(raw) {
@@ -140,10 +144,8 @@ function extractMessageText(content) {
   return parts.join(" ");
 }
 
-function walkJsonlFiles(rootDir, cutoffMs) {
-  const results = [];
-  if (!fs.existsSync(rootDir)) return results;
-
+async function walkJsonlFiles(rootDir, cutoffMs, skipSettingsLocks = false) {
+  const files = [];
   const stack = [rootDir];
   while (stack.length > 0) {
     const dir = stack.pop();
@@ -154,20 +156,63 @@ function walkJsonlFiles(rootDir, cutoffMs) {
       continue;
     }
     for (const entry of entries) {
-      const fullPath = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        stack.push(fullPath);
+        // Droid settings locks contain only lock metadata.
+        if (skipSettingsLocks && /\.settings\.json\.lock(?:\..+\.pending)?$/.test(entry.name)) continue;
+        stack.push(path.join(dir, entry.name));
       } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
-        try {
-          const stat = fs.statSync(fullPath);
-          if (stat.mtimeMs >= cutoffMs) {
-            results.push({ filePath: fullPath, stat });
-          }
-        } catch {}
+        files.push(path.join(dir, entry.name));
       }
     }
   }
-  return results;
+
+  // Bound in-flight stats and preserve traversal order for timestamp ties.
+  let cursor = 0;
+  const results = new Array(files.length);
+  // A worker keeps one stat in flight. Use callbacks here to avoid allocating
+  // several promises for each old file in large archives.
+  function collect() {
+    return new Promise((resolve) => {
+      function next() {
+        if (cursor >= files.length) return resolve();
+        const index = cursor++;
+        const filePath = files[index];
+        fs.stat(filePath, (err, stat) => {
+          if (!err && stat.mtimeMs >= cutoffMs) results[index] = { filePath, stat };
+          next();
+        });
+      }
+      next();
+    });
+  }
+  await Promise.all(Array.from({ length: Math.min(16, files.length) }, collect));
+  return results.filter(Boolean);
+}
+
+// Keep only the current line and a chunk. The decoder carries split UTF-8 sequences.
+function* jsonLines(filePath, buffer = Buffer.allocUnsafe(64 * 1024)) {
+  const fd = fs.openSync(filePath, "r");
+  try {
+    const decoder = new StringDecoder("utf8");
+    let tail = "";
+    for (;;) {
+      const size = fs.readSync(fd, buffer, 0, buffer.length, null);
+      if (!size) break;
+      const chunk = decoder.write(buffer.subarray(0, size));
+      let start = 0;
+      for (let end = chunk.indexOf("\n"); end >= 0; end = chunk.indexOf("\n", start)) {
+        const line = (tail + chunk.slice(start, end)).trim();
+        tail = "";
+        if (line) yield line;
+        start = end + 1;
+      }
+      tail += chunk.slice(start);
+    }
+    const last = (tail + decoder.end()).trim();
+    if (last) yield last;
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 function cleanClaudeDisplay(rawDisplay, pastedContents) {
@@ -210,7 +255,7 @@ function scanAntigravity({ homeDir, cutoffMs }) {
          WHERE nesting_depth = 0
            AND (parent_conversation_id = '' OR parent_conversation_id IS NULL)`,
       )
-      .all();
+      .iterate();
 
     const out = [];
     for (const row of rows) {
@@ -259,13 +304,8 @@ function scanClaude({ homeDir, cutoffMs }) {
   const filePath = path.join(homeDir, ".claude", "history.jsonl");
   if (!fs.existsSync(filePath)) return [];
 
-  const raw = fs.readFileSync(filePath, "utf8");
   const bySession = new Map();
-  const lines = raw.split(/\r?\n/);
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
-    if (!line) continue;
+  for (const line of jsonLines(filePath)) {
     let obj;
     try {
       obj = JSON.parse(line);
@@ -343,11 +383,7 @@ function readCodexThreadNames(homeDir) {
   if (!fs.existsSync(indexPath)) return map;
 
   try {
-    const raw = fs.readFileSync(indexPath, "utf8");
-    const lines = raw.split(/\r?\n/);
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i].trim();
-      if (!line) continue;
+    for (const line of jsonLines(indexPath)) {
       try {
         const obj = JSON.parse(line);
         const id = typeof obj.id === "string" ? obj.id.trim() : "";
@@ -365,13 +401,8 @@ function scanCodexFallbackHistory(homeDir, cutoffMs, threadNameMap) {
   const historyPath = path.join(homeDir, ".codex", "history.jsonl");
   if (!fs.existsSync(historyPath)) return [];
 
-  const raw = fs.readFileSync(historyPath, "utf8");
   const bySession = new Map();
-  const lines = raw.split(/\r?\n/);
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
-    if (!line) continue;
+  for (const line of jsonLines(historyPath)) {
     let obj;
     try {
       obj = JSON.parse(line);
@@ -383,7 +414,6 @@ function scanCodexFallbackHistory(homeDir, cutoffMs, threadNameMap) {
     if (!SAFE_ID_RE.test(sessionId)) continue;
 
     const ts = parseTimestamp(obj.ts);
-    const cleaned = cleanTitle(obj.text);
 
     let entry = bySession.get(sessionId);
     if (!entry) {
@@ -400,9 +430,7 @@ function scanCodexFallbackHistory(homeDir, cutoffMs, threadNameMap) {
       if (entry.createdAt <= 0 || ts < entry.createdAt) entry.createdAt = ts;
       if (ts > entry.finishedAt) entry.finishedAt = ts;
     }
-    if (!entry.firstText && cleaned) {
-      entry.firstText = cleaned;
-    }
+    if (!entry.firstText) entry.firstText = cleanTitle(obj.text);
   }
 
   const out = [];
@@ -444,7 +472,7 @@ function scanCodex({ homeDir, cutoffMs }) {
            AND (source IS NULL OR source NOT LIKE '{"subagent":%')
            AND updated_at >= ?`,
       )
-      .all(cutoffSec);
+      .iterate(cutoffSec);
 
     const out = [];
     for (const row of rows) {
@@ -485,180 +513,150 @@ function scanCodex({ homeDir, cutoffMs }) {
   }
 }
 
-function scanDroid({ homeDir, cutoffMs }) {
+async function scanDroid({ homeDir, cutoffMs }) {
   const rootDir = path.join(homeDir, ".factory", "sessions");
-  const files = walkJsonlFiles(rootDir, cutoffMs);
+  const files = await walkJsonlFiles(rootDir, cutoffMs, true);
+  const buffer = Buffer.allocUnsafe(8 * 1024);
   const out = [];
 
   for (const { filePath, stat } of files) {
-    let raw;
+    const lines = jsonLines(filePath, buffer);
     try {
-      raw = fs.readFileSync(filePath, "utf8");
+      const header = JSON.parse(lines.next().value);
+      if (header?.type !== "session_start") continue;
+      const sessionId = typeof header.id === "string" ? header.id.trim() : "";
+      if (!SAFE_ID_RE.test(sessionId)) continue;
+      const cwd = normalizeCwd(header.cwd);
+      const rawHeaderTitle = cleanTitle(header.title);
+      const isGenericTitle = !rawHeaderTitle || DROID_GENERIC_TITLE_RE.test(rawHeaderTitle);
+
+      let earliestTs = parseTimestamp(header.timestamp || header.createdAt || header.time);
+      let userPromptTitle = "";
+      let inspectedEarlyLines = 0;
+
+      for (const line of lines) {
+        let obj;
+        try {
+          obj = JSON.parse(line);
+        } catch {
+          continue;
+        }
+
+        if (inspectedEarlyLines < 2) {
+          inspectedEarlyLines++;
+          const ts = parseTimestamp(obj.timestamp || obj.createdAt || obj.time);
+          if (ts > 0 && (earliestTs <= 0 || ts < earliestTs)) {
+            earliestTs = ts;
+          }
+        }
+
+        if (
+          isGenericTitle &&
+          !userPromptTitle &&
+          obj?.type === "message" &&
+          obj.message?.role === "user" &&
+          !obj.message?.hookEventName
+        ) {
+          const text = extractMessageText(obj.message.content)
+            .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, " ")
+            .trim();
+          const cleaned = cleanTitle(text);
+          if (cleaned) {
+            userPromptTitle = cleaned;
+          }
+        }
+        if (inspectedEarlyLines >= 2 && (!isGenericTitle || userPromptTitle)) break;
+      }
+
+      const title = isGenericTitle ? userPromptTitle : rawHeaderTitle;
+      if (!title || isIgnoredPrompt(rawHeaderTitle, userPromptTitle, title)) continue;
+
+      const finishedAt = Math.round(stat.mtimeMs);
+      const birthMs = stat.birthtimeMs && stat.birthtimeMs > 0 ? Math.round(stat.birthtimeMs) : finishedAt;
+      const createdAt = earliestTs > 0 ? earliestTs : Math.min(birthMs, finishedAt);
+
+      out.push({
+        agent: "droid",
+        sessionId,
+        title,
+        cwd,
+        createdAt,
+        finishedAt,
+      });
     } catch {
-      continue;
+      // A session may disappear or have an incomplete header.
+    } finally {
+      lines.return();
     }
-
-    const lines = raw.split(/\r?\n/);
-    let header = null;
-    let headerIdx = -1;
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i].trim();
-      if (!line) continue;
-      try {
-        header = JSON.parse(line);
-        headerIdx = i;
-      } catch {
-        header = null;
-      }
-      break;
-    }
-    if (!header || header.type !== "session_start") continue;
-
-    const sessionId = typeof header.id === "string" ? header.id.trim() : "";
-    if (!SAFE_ID_RE.test(sessionId)) continue;
-
-    const cwd = normalizeCwd(header.cwd);
-    const rawHeaderTitle = cleanTitle(header.title);
-    const isGenericTitle = !rawHeaderTitle || DROID_GENERIC_TITLE_RE.test(rawHeaderTitle);
-
-    let earliestTs = parseTimestamp(header.timestamp || header.createdAt || header.time);
-    let userPromptTitle = "";
-    let inspectedEarlyLines = 0;
-
-    for (let i = headerIdx + 1; i < lines.length; i++) {
-      const line = lines[i].trim();
-      if (!line) continue;
-      if (!isGenericTitle && inspectedEarlyLines >= 2) break;
-
-      let obj;
-      try {
-        obj = JSON.parse(line);
-      } catch {
-        continue;
-      }
-
-      if (inspectedEarlyLines < 2) {
-        inspectedEarlyLines++;
-        const ts = parseTimestamp(obj.timestamp || obj.createdAt || obj.time);
-        if (ts > 0 && (earliestTs <= 0 || ts < earliestTs)) {
-          earliestTs = ts;
-        }
-      }
-
-      if (
-        isGenericTitle &&
-        !userPromptTitle &&
-        obj.type === "message" &&
-        obj.message?.role === "user" &&
-        !obj.message?.hookEventName
-      ) {
-        const text = extractMessageText(obj.message.content)
-          .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, " ")
-          .trim();
-        const cleaned = cleanTitle(text);
-        if (cleaned) {
-          userPromptTitle = cleaned;
-          if (inspectedEarlyLines >= 2) break;
-        }
-      }
-    }
-
-    const title = isGenericTitle ? userPromptTitle : rawHeaderTitle;
-    if (!title || isIgnoredPrompt(rawHeaderTitle, userPromptTitle, title)) continue;
-
-    const finishedAt = Math.round(stat.mtimeMs);
-    const birthMs = stat.birthtimeMs && stat.birthtimeMs > 0 ? Math.round(stat.birthtimeMs) : finishedAt;
-    const createdAt = earliestTs > 0 ? earliestTs : Math.min(birthMs, finishedAt);
-
-    out.push({
-      agent: "droid",
-      sessionId,
-      title,
-      cwd,
-      createdAt,
-      finishedAt,
-    });
   }
 
   return out;
 }
 
-function scanPi({ homeDir, cutoffMs }) {
+async function scanPi({ homeDir, cutoffMs }) {
   const rootDir = path.join(homeDir, ".pi", "agent", "sessions");
-  const files = walkJsonlFiles(rootDir, cutoffMs);
+  const files = await walkJsonlFiles(rootDir, cutoffMs);
+  const buffer = Buffer.allocUnsafe(64 * 1024);
   const out = [];
 
   for (const { filePath, stat } of files) {
-    let raw;
+    const lines = jsonLines(filePath, buffer);
     try {
-      raw = fs.readFileSync(filePath, "utf8");
-    } catch {
-      continue;
-    }
+      const header = JSON.parse(lines.next().value);
+      if (header?.type !== "session") continue;
+      const sessionId = typeof header.id === "string" ? header.id.trim() : "";
+      if (!SAFE_ID_RE.test(sessionId)) continue;
+      const cwd = normalizeCwd(header.cwd);
+      let customName = "";
+      let firstPrompt = "";
+      let firstMeaningfulPrompt = "";
 
-    const lines = raw.split(/\r?\n/);
-    let header = null;
-    let headerIdx = -1;
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i].trim();
-      if (!line) continue;
-      try {
-        header = JSON.parse(line);
-        headerIdx = i;
-      } catch {
-        header = null;
-      }
-      break;
-    }
-    if (!header || header.type !== "session") continue;
+      for (const line of lines) {
+        // Skip large tool outputs, but allow later renames and escaped JSON keys.
+        const mayName = line.includes('"session_info"');
+        const mayPrompt = !firstMeaningfulPrompt && line.includes('"user"');
+        if (!mayName && !mayPrompt && !line.includes("\\u")) continue;
+        let obj;
+        try {
+          obj = JSON.parse(line);
+        } catch {
+          continue;
+        }
 
-    const sessionId = typeof header.id === "string" ? header.id.trim() : "";
-    if (!SAFE_ID_RE.test(sessionId)) continue;
-
-    const cwd = normalizeCwd(header.cwd);
-    let customName = "";
-    let firstPrompt = "";
-    let firstMeaningfulPrompt = "";
-
-    for (let i = headerIdx + 1; i < lines.length; i++) {
-      const line = lines[i].trim();
-      if (!line) continue;
-      let obj;
-      try {
-        obj = JSON.parse(line);
-      } catch {
-        continue;
-      }
-
-      if (obj.type === "session_info" && typeof obj.name === "string" && obj.name.trim()) {
-        const cleaned = cleanTitle(obj.name);
-        if (cleaned) customName = cleaned;
-      } else if (obj.type === "message" && obj.message?.role === "user") {
-        const cleaned = cleanTitle(extractMessageText(obj.message.content));
-        if (!cleaned) continue;
-        if (!firstPrompt) firstPrompt = cleaned;
-        if (!firstMeaningfulPrompt && !PI_TRIVIAL_GREETING_RE.test(cleaned)) {
-          firstMeaningfulPrompt = cleaned;
+        if (obj?.type === "session_info" && typeof obj.name === "string" && obj.name.trim()) {
+          const cleaned = cleanTitle(obj.name);
+          if (cleaned) customName = cleaned;
+        } else if (obj?.type === "message" && obj.message?.role === "user") {
+          const cleaned = cleanTitle(extractMessageText(obj.message.content));
+          if (!cleaned) continue;
+          if (!firstPrompt) firstPrompt = cleaned;
+          if (!firstMeaningfulPrompt && !PI_TRIVIAL_GREETING_RE.test(cleaned)) {
+            firstMeaningfulPrompt = cleaned;
+          }
         }
       }
+
+      const bestPrompt = firstMeaningfulPrompt || firstPrompt;
+      const title = customName || bestPrompt;
+      if (isIgnoredPrompt(customName, firstPrompt, firstMeaningfulPrompt, title)) continue;
+      const finishedAt = Math.round(stat.mtimeMs);
+      const headerTs = parseTimestamp(header.timestamp);
+      const birthMs = stat.birthtimeMs && stat.birthtimeMs > 0 ? Math.round(stat.birthtimeMs) : finishedAt;
+      const createdAt = headerTs || Math.min(birthMs, finishedAt);
+
+      out.push({
+        agent: "pi",
+        sessionId,
+        title,
+        cwd,
+        createdAt,
+        finishedAt,
+      });
+    } catch {
+      // A session may disappear or have an incomplete header.
+    } finally {
+      lines.return();
     }
-
-    const bestPrompt = firstMeaningfulPrompt || firstPrompt;
-    const title = customName || bestPrompt;
-    if (isIgnoredPrompt(customName, firstPrompt, firstMeaningfulPrompt, title)) continue;
-    const finishedAt = Math.round(stat.mtimeMs);
-    const headerTs = parseTimestamp(header.timestamp);
-    const birthMs = stat.birthtimeMs && stat.birthtimeMs > 0 ? Math.round(stat.birthtimeMs) : finishedAt;
-    const createdAt = headerTs || Math.min(birthMs, finishedAt);
-
-    out.push({
-      agent: "pi",
-      sessionId,
-      title,
-      cwd,
-      createdAt,
-      finishedAt,
-    });
   }
 
   return out;
@@ -701,8 +699,8 @@ function dedupeAndClamp(items, maxPerAgent) {
     .slice(0, maxPerAgent);
 }
 
-function main() {
-  const { homeDir, days, maxPerAgent, maxTotal } = parseArgs(process.argv.slice(2));
+async function main() {
+  const { homeDir, days, maxPerAgent, maxTotal, skip } = parseArgs(process.argv.slice(2));
   const scannedAt = Date.now();
   const cutoffMs = scannedAt - days * DAY_MS;
 
@@ -710,16 +708,23 @@ function main() {
   const stats = {};
   const errors = {};
 
-  for (const [agent, scanFn] of Object.entries(LOCAL_AGENT_ADAPTERS)) {
+  // Start file metadata requests first. Merge in adapter order, even for ties.
+  const agents = Object.keys(LOCAL_AGENT_ADAPTERS);
+  const scan = async (agent) => {
+    if (skip.has(agent)) return [];
     try {
-      const rawItems = scanFn({ homeDir, cutoffMs, maxPerAgent });
-      const normalized = dedupeAndClamp(rawItems, maxPerAgent);
-      stats[agent] = normalized.length;
-      sessions.push(...normalized);
+      const rawItems = await LOCAL_AGENT_ADAPTERS[agent]({ homeDir, cutoffMs, maxPerAgent });
+      return dedupeAndClamp(rawItems, maxPerAgent);
     } catch (err) {
-      stats[agent] = 0;
       errors[agent] = err instanceof Error ? err.message : String(err);
+      return [];
     }
+  };
+  const pending = new Map(["droid", "pi"].map((agent) => [agent, scan(agent)]));
+  for (const agent of agents) {
+    const items = await (pending.get(agent) || scan(agent));
+    stats[agent] = items.length;
+    sessions.push(...items);
   }
 
   sessions.sort((a, b) => (b.finishedAt || 0) - (a.finishedAt || 0));
@@ -736,4 +741,4 @@ function main() {
   );
 }
 
-main();
+await main();
